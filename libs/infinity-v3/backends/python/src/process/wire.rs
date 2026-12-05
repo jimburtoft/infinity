@@ -4,7 +4,7 @@ use crate::batch::PackedInputs;
 use bytemuck::{cast_slice, Pod};
 use infinity_v3_backend_core::{
     result_memory::{global_pool, ResultLease},
-    BackendError, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
+    BackendError, DecisionOutput, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::mem::MaybeUninit;
@@ -17,6 +17,7 @@ const ERROR: u32 = 1;
 const PROBE: u32 = 2;
 const EMBED: u32 = 3;
 const PREDICT: u32 = 4;
+const DECIDE: u32 = 5;
 const POOLED: u32 = 0;
 const ALL_TOKENS: u32 = 1;
 
@@ -41,6 +42,9 @@ pub(super) enum Request<'a> {
     Embed(PackedInputs<'a>),
     #[serde(skip)]
     Predict(PackedInputs<'a>),
+    /// Laya decisions: packed batch plus question types, marker offsets and markers.
+    #[serde(skip)]
+    Decide(PackedInputs<'a>, &'a [u32], &'a [u32], &'a [u32]),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +55,8 @@ pub(super) enum Response {
     Embeddings(Embeddings),
     #[serde(skip)]
     Predictions(Predictions),
+    #[serde(skip)]
+    Decisions(Vec<DecisionOutput>),
 }
 
 enum Part<'a> {
@@ -232,10 +238,13 @@ impl<'a> Reader<'a> {
 
 impl<'a> Request<'a> {
     pub(super) fn encode(&self) -> Result<Frame<'_>, BackendError> {
-        let (tag, batch) = match self {
-            Self::Probe(batch) => (PROBE, batch),
-            Self::Embed(batch) => (EMBED, batch),
-            Self::Predict(batch) => (PREDICT, batch),
+        let (tag, batch, decision) = match self {
+            Self::Probe(batch) => (PROBE, batch, None),
+            Self::Embed(batch) => (EMBED, batch, None),
+            Self::Predict(batch) => (PREDICT, batch, None),
+            Self::Decide(batch, types, offsets, markers) => {
+                (DECIDE, batch, Some((*types, *offsets, *markers)))
+            }
             _ => return Frame::control(CONTROL, MAX_REQUEST_BYTES, self),
         };
         let mut frame = Frame::new(tag, MAX_REQUEST_BYTES);
@@ -248,6 +257,11 @@ impl<'a> Request<'a> {
             batch.raw_indices,
         ] {
             frame.array(array)?;
+        }
+        if let Some((types, offsets, markers)) = decision {
+            frame.array(types)?;
+            frame.array(offsets)?;
+            frame.array(markers)?;
         }
         Ok(frame)
     }
@@ -266,6 +280,13 @@ impl<'a> Request<'a> {
             pooled_indices: reader.array()?,
             raw_indices: reader.array()?,
         };
+        if tag == DECIDE {
+            let types = reader.array()?;
+            let offsets = reader.array()?;
+            let markers = reader.array()?;
+            reader.finish()?;
+            return Ok(Self::Decide(batch, types, offsets, markers));
+        }
         reader.finish()?;
         match tag {
             PROBE => Ok(Self::Probe(batch)),
@@ -304,6 +325,16 @@ pub(super) fn encode_result(
             }
             Ok(frame)
         }
+        Ok(Response::Decisions(values)) => {
+            // One entry per sequence: [count, logits..., action_probability] as f32 rows.
+            let mut frame = Frame::new(DECIDE, MAX_RESPONSE_BYTES);
+            frame.count(values.len())?;
+            for value in values.iter() {
+                frame.array(value.logits.as_slice())?;
+                frame.array(std::slice::from_ref(&value.action_probability))?;
+            }
+            Ok(frame)
+        }
         Ok(control) => Frame::control(CONTROL, MAX_RESPONSE_BYTES, control),
     }
 }
@@ -323,6 +354,35 @@ impl Response {
             CONTROL => return wire.control(),
             ERROR => return Err(wire.control()?),
             EMBED | PREDICT => {}
+            DECIDE => {
+                let count = wire.count()?;
+                let mut scan = Reader(wire.0);
+                let mut size = 0;
+                for _ in 0..count {
+                    size += std::mem::size_of_val(scan.array::<f32>()?);
+                    scan.array::<f32>()?;
+                }
+                scan.finish()?;
+                let _memory = reserve(size)?;
+                let pool = global_pool()?;
+                let mut result = Vec::new();
+                result.try_reserve_exact(count).map_err(transport_error)?;
+                for _ in 0..count {
+                    let logits = wire.float_row()?;
+                    let action = wire.array::<f32>()?;
+                    let action_probability = *action
+                        .first()
+                        .ok_or_else(|| transport_error("missing decision action probability"))?;
+                    let memory = Some(pool.reserve(std::mem::size_of_val(logits.as_slice()))?);
+                    result.push(DecisionOutput {
+                        logits,
+                        action_probability,
+                        memory,
+                    });
+                }
+                wire.finish()?;
+                return Ok(Self::Decisions(result));
+            }
             _ => return Err(transport_error("unknown IPC response")),
         }
         let count = wire.count()?;
