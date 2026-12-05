@@ -1,6 +1,7 @@
 use crate::envelope::OutputSnapshot;
 use infinity_v3_backend_core::{
-    result_memory, BackendError, Batch, Embedding, Embeddings, Predictions, SharedF32,
+    result_memory, BackendError, Batch, DecisionInput, DecisionOutput, Embedding, Embeddings,
+    Predictions, SharedF32,
 };
 use numpy::PyArray1;
 use pyo3::prelude::*;
@@ -20,6 +21,11 @@ pub(crate) struct PaddedInputs {
     pub lengths: Vec<i64>,
     pub pooled_indices: Vec<i64>,
     pub raw_indices: Vec<i64>,
+    /// Typed decisions only: per-sequence question type, marker offsets (`batch_size + 1`
+    /// entries into `markers`), and sequence-relative marker positions. Empty otherwise.
+    pub question_types: Vec<i64>,
+    pub marker_offsets: Vec<i64>,
+    pub markers: Vec<i64>,
 }
 
 /// Keeps the Rust input buffers alive while queued numpy views reference them.
@@ -51,6 +57,9 @@ impl PaddedInputs {
             ("lengths", &self.lengths),
             ("pooled_indices", &self.pooled_indices),
             ("raw_indices", &self.raw_indices),
+            ("question_types", &self.question_types),
+            ("marker_offsets", &self.marker_offsets),
+            ("markers", &self.markers),
         ] {
             // SAFETY: the NumPy base owns the immutable Rust buffers.
             let view = unsafe {
@@ -209,8 +218,120 @@ impl PackedInputs<'_> {
             lengths,
             pooled_indices: pooled_indices.iter().copied().map(i64::from).collect(),
             raw_indices: raw_indices.iter().copied().map(i64::from).collect(),
+            question_types: Vec::new(),
+            marker_offsets: Vec::new(),
+            markers: Vec::new(),
         })
     }
+}
+
+/// Flattened Laya decision metadata in sequence order. `Warmup` entries become a
+/// question type of 0 with no markers; the plugin returns no logits for them.
+pub(crate) struct DecisionArrays {
+    pub question_types: Vec<i64>,
+    pub marker_offsets: Vec<i64>,
+    pub markers: Vec<i64>,
+}
+
+pub(crate) fn decision_arrays(
+    inputs: &[DecisionInput],
+    batch_size: usize,
+) -> Result<DecisionArrays, BackendError> {
+    let invalid = |message: &str| BackendError::Inference(message.into());
+    if inputs.len() != batch_size {
+        return Err(invalid("Python backend decision inputs do not match the batch"));
+    }
+    let mut question_types = Vec::with_capacity(batch_size);
+    let mut marker_offsets = Vec::with_capacity(batch_size + 1);
+    let mut markers = Vec::new();
+    marker_offsets.push(0);
+    for input in inputs {
+        match input {
+            DecisionInput::Laya {
+                question_type,
+                markers: sequence_markers,
+            } => {
+                question_types.push(
+                    i64::try_from(*question_type).map_err(|_| invalid("question type overflow"))?,
+                );
+                for &marker in sequence_markers {
+                    markers.push(i64::try_from(marker).map_err(|_| invalid("marker overflow"))?);
+                }
+            }
+            DecisionInput::Warmup => question_types.push(0),
+            _ => {
+                return Err(invalid(
+                    "Python backend supports only Laya typed decisions",
+                ))
+            }
+        }
+        marker_offsets.push(i64::try_from(markers.len()).map_err(|_| invalid("marker overflow"))?);
+    }
+    Ok(DecisionArrays {
+        question_types,
+        marker_offsets,
+        markers,
+    })
+}
+
+impl PaddedInputs {
+    pub(crate) fn with_decisions(mut self, decisions: DecisionArrays) -> Self {
+        self.question_types = decisions.question_types;
+        self.marker_offsets = decisions.marker_offsets;
+        self.markers = decisions.markers;
+        self
+    }
+}
+
+/// Decision results: one row per sequence, `[logit_0 .. logit_{k-1}, (padding), action_probability]`
+/// with width `max_k + 1`. The marker offsets give each sequence's option count `k`.
+pub(crate) fn pack_decisions(
+    output: OutputSnapshot,
+    inputs: &PaddedInputs,
+    pool: &Arc<result_memory::ResultPool>,
+) -> Result<Vec<DecisionOutput>, BackendError> {
+    let OutputSnapshot {
+        values,
+        rows,
+        width,
+        memory: _snapshot,
+    } = output;
+    let invalid = |message: String| BackendError::Inference(message);
+    if rows != inputs.batch_size {
+        return Err(invalid(format!(
+            "Python backend returned {rows} decision rows; expected {}",
+            inputs.batch_size
+        )));
+    }
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(rows)
+        .map_err(|error| BackendError::Overloaded(error.to_string()))?;
+    for index in 0..rows {
+        let start = inputs.marker_offsets[index] as usize;
+        let end = inputs.marker_offsets[index + 1] as usize;
+        let count = end - start;
+        if count + 1 > width {
+            return Err(invalid(format!(
+                "Python backend decision row {index} has width {width}; needs {}",
+                count + 1
+            )));
+        }
+        let row = &values[index * width..(index + 1) * width];
+        let bytes = count * std::mem::size_of::<f32>();
+        let memory = pool.reserve(bytes)?;
+        let mut logits = Vec::new();
+        logits
+            .try_reserve_exact(count)
+            .map_err(|error| BackendError::Overloaded(error.to_string()))?;
+        logits.extend_from_slice(&row[..count]);
+        result.push(DecisionOutput {
+            logits,
+            action_probability: row[width - 1],
+            memory: Some(memory),
+        });
+    }
+    Ok(result)
 }
 
 /// Private, immutable Rust allocation backing shared float rows.

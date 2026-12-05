@@ -1,0 +1,329 @@
+"""AWS Neuron (Trainium2) backend for Infinity v3 Laya typed decisions.
+
+Infinity's router builds the Laya sequences, schedules batches and post-processes the answers. This plugin
+runs the ModernBERT encoder and the Laya decision head on one NeuronCore with PyTorch Native
+(`torch.compile(backend="neuron")`). It uses:
+
+* static shape buckets, so a batch never triggers a recompile after warmup;
+* sequence packing: questions are packed first-fit into rows of a bucket length with block-diagonal attention,
+  so padding to the batch's longest sequence is not computed;
+* bf16 weights with an fp32 residual stream, which matches the CPU FP32 reference within the bf16 floor;
+* above 1024 tokens, nkilib `attention_cte` with per-segment bounds for global layers and a fused banded
+  sliding-window kernel for the 128-token local layers.
+
+One child process per NeuronCore (`process_groups`), each pinned with `NEURON_RT_VISIBLE_CORES`.
+
+    infinity_v3 --model-id /models/laya --backend python-backend \
+        --python-config '{"backend":"neuron","cores":8}'
+
+Config keys (all optional):
+    cores            NeuronCores to use (default: all visible; one replica per core)
+    lnc              logical NeuronCore size, 1 or 2 (default 1 on trn2: 8 cores per device)
+    buckets          row lengths to pack into (default 128,192,256,384,512, then powers of two up to
+                     max_input_length). The intermediate 192/384 buckets keep a sequence a few tokens over a
+                     power of two from running at twice its length.
+    rows             packed rows per forward, per bucket length, e.g. {"128": 64, "512": 16}
+    r_step           packed-row bucket step above 8 rows (default 8)
+    mix_buckets      cost-based choice of a shared packing length across buckets (default false)
+    warmup           compile every static shape before serving (default true). Warmup takes about 11 min
+                     cold for the default buckets with one replica; replicas share the compile cache.
+
+Set INFINITY_NEURON_TIMING=1 to print per-replica device / host timing every 100 batches.
+"""
+from __future__ import annotations
+
+import bisect
+import json
+import os
+from typing import Any
+
+import numpy as np
+
+PROTOCOL_VERSION = 1
+
+_DEFAULT_ROWS = {128: 64, 192: 40, 256: 32, 384: 24, 512: 16, 1024: 16, 2048: 8, 4096: 4, 8192: 2}
+# Static shape grid. For a bucket length L and packed rows R, the slot / question capacities are fixed functions of
+# (R, L) so every reachable forward is one of a handful of shapes that warmup compiles ahead of serving: a cold
+# neuronx-cc compile (30-90 s) inside Infinity's 60 s inference deadline would fail the replica pool.
+_MIN_TOKENS_PER_Q = 32
+_TIMING = os.environ.get("INFINITY_NEURON_TIMING", "0") == "1"
+_TIMES = {"batches": 0, "calls": 0, "rows": 0, "q": 0, "submit_s": 0.0, "device_s": 0.0, "host_pack_s": 0.0}   # a Laya sequence is >= ~40 tokens ([CLS] head [SEP] markers [SEP] state [SEP])
+
+
+def _visible_cores(config: dict) -> int:
+    if "cores" in config:
+        return int(config["cores"])
+    lnc = int(config.get("lnc", 1))
+    try:  # neuron-ls is cheap and does not initialise the runtime
+        import subprocess
+
+        out = subprocess.run(["neuron-ls", "--json-output"], capture_output=True, text=True, timeout=20)
+        devices = json.loads(out.stdout[out.stdout.index("["):])
+        # neuron-ls reports logical cores at the host's default LNC; convert to physical, then to `lnc`
+        physical = sum(int(d.get("nc_count", 4)) * int(d.get("logical_neuroncore_config", 1)) for d in devices)
+        return max(1, physical // lnc)
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def capabilities(config_json: str) -> dict:
+    """Inside a child created by process_groups, NEURON_RT_VISIBLE_CORES pins exactly one logical core."""
+    config = json.loads(config_json or "{}")
+    if os.environ.get("NEURON_RT_VISIBLE_CORES"):
+        return {"visible_device_count": 1, "supports_replication": False}
+    return {"visible_device_count": _visible_cores(config), "supports_replication": True}
+
+
+def process_groups(config_json: str):
+    """One child per logical NeuronCore; the device must not be initialised in the router."""
+    config = json.loads(config_json or "{}")
+    lnc = int(config.get("lnc", 1))
+    n = _visible_cores(config)
+    return [{"env": {"NEURON_RT_VISIBLE_CORES": str(i * lnc) if lnc == 1 else "%d-%d" % (i * lnc, i * lnc + lnc - 1),
+                     "NEURON_LOGICAL_NC_CONFIG": str(lnc)},
+             "devices": [0]} for i in range(n)]
+
+
+class NeuronLayaExecutor:
+    def __init__(self, model_path: str, config: dict, serving_limits: dict | None, model_type: str):
+        if model_type != "decision":
+            raise ValueError("the Neuron backend serves Laya decision checkpoints (model_type=decision); got %r"
+                             % model_type)
+        os.environ.setdefault("USE_TF", "0")
+        import torch
+        import torch._dynamo as dyn
+        import torch_neuronx  # noqa: F401
+        from laya.common import build_model  # noqa: F401  (ensures laya is importable)
+        import laya
+        from laya_neuron.model import LayerwiseForward, NeuronDecisionForward
+
+        self.torch = torch
+        for k, v in (("cache_size_limit", 256), ("recompile_limit", 256), ("accumulated_cache_size_limit", 4096)):
+            if hasattr(dyn.config, k):
+                setattr(dyn.config, k, max(getattr(dyn.config, k), v))
+        max_len = int((serving_limits or {}).get("max_input_length") or 512)
+        agent = laya.load(model_path, device="cpu", vegaml=False)
+        self.pad_id = agent.tok.pad_token_id
+        buckets = config.get("buckets") or [b for b in (128, 192, 256, 384, 512, 1024, 2048, 4096, 8192) if b < max_len] + [
+            max(128, ((max_len + 127) // 128) * 128)]
+        self.buckets = sorted({int(b) for b in buckets})
+        rows = {int(k): int(v) for k, v in (config.get("rows") or {}).items()}
+        self.rows = {L: rows.get(L, _DEFAULT_ROWS.get(L, 2)) for L in self.buckets}
+        long_l = max(self.buckets) >= 1024
+        model = agent.model.eval().to(torch.bfloat16)
+        fwd = NeuronDecisionForward(model, attn="nki" if long_l else "explicit", gelu_impl="erf_fp32",
+                                    nki_min_len=1024).eval().to("neuron")
+        compile_fn = lambda f: torch.compile(f, backend="neuron", dynamic=False, fullgraph=True)  # noqa: E731
+        swa = bool(config.get("swa_kernel", True)) and long_l
+        self.forward = LayerwiseForward(fwd, compile_fn, window_min_len=1024, head_select=True,
+                                        **({"swa_kernel": True} if swa else {}))
+        self.forward.resid_fp32 = True
+        self.kmax_bucket = int(config.get("kmax", 16))
+        # Packed-row buckets: powers of two up to 8, then steps of `r_step` (padding a 33-row batch to 64 doubles
+        # device work; device time is ~95% of a replica's busy time).
+        r_step = int(config.get("r_step", 8))
+        self.mix_buckets = bool(config.get("mix_buckets", False))
+        self.r_buckets = {L: sorted({r for r in (1, 2, 4, 8) if r <= self.rows[L]} |
+                                    set(range(r_step, self.rows[L] + 1, r_step)) | {self.rows[L]})
+                          for L in self.buckets}
+        self.closed = False
+        if config.get("warmup", True):
+            self.warmup()
+        for k in _TIMES:
+            _TIMES[k] = 0 if isinstance(_TIMES[k], int) else 0.0
+
+    # --------------------------------------------------------------- packing
+    def _pack(self, seqs, L, R):
+        from laya_neuron.runtime import pack_sequences
+        kneed = max((len(s["markers"]) for s in seqs), default=1)
+        K = self.kmax_bucket if kneed <= self.kmax_bucket else 128
+        t, rows = pack_sequences(seqs, L, R=R, K=K, pad_id=self.pad_id)
+        return t, rows, K
+
+    def _caps(self, L, Rp, K):
+        """Static slot / question capacity for (L, R, K)."""
+        q_per_row = max(1, L // _MIN_TOKENS_PER_Q)
+        Qp = Rp * q_per_row
+        Sp = q_per_row * (1 + K)
+        return Sp, Qp
+
+    def _run_packed(self, seqs, L):
+        """Run one packed forward for `seqs` (all fit in one call). Returns (logits [Q,K], act [Q,3])."""
+        torch = self.torch
+        import time as _time
+        _tp0 = _time.perf_counter()
+        t, rows, K = self._pack(seqs, L, R=None)
+        ids, seg, pos, qt, slot, qc, qm, mm = t
+        R, S, Q = ids.shape[0], slot.shape[1], qc.shape[0]
+        Rp = _bucket(self.r_buckets[L], R)
+        Sp, Qp = self._caps(L, Rp, K)
+        assert S <= Sp and Q <= Qp, (S, Sp, Q, Qp)
+
+        def pad(x, shape, val=0):
+            out = torch.full(shape, val, dtype=x.dtype)
+            out[tuple(slice(0, n) for n in x.shape)] = x
+            return out
+        ids2 = pad(ids, (Rp, L), self.pad_id)
+        seg2, pos2, qt2 = pad(seg, (Rp, L)), pad(pos, (Rp, L)), pad(qt, (Rp, L))
+        slot2 = pad(slot, (Rp, Sp))
+        qc2 = pad((qc // S) * Sp + qc % S, (Qp,))
+        qm2 = pad((qm // S) * Sp + qm % S, (Qp, K))
+        mm2 = pad(mm, (Qp, K)); mm2[Q:, 0] = True
+        import time as _time
+        t1 = _time.perf_counter()
+        if _TIMING:
+            _TIMES["host_pack_s"] += t1 - _tp0
+        with torch.no_grad():
+            lo, act = self.forward.forward_packed(*[x.to("neuron") for x in (ids2, seg2, pos2, qt2, slot2, qc2,
+                                                                                  qm2, mm2)])
+            lo_c, act_c = lo[:Q].float().cpu().numpy(), torch.softmax(act[:Q].float(), -1).cpu().numpy()
+        t2 = _time.perf_counter()
+        if _TIMING:
+            _TIMES["device_s"] += t2 - t1
+            _TIMES["calls"] += 1
+            _TIMES["rows"] += Rp
+            _TIMES["q"] += Q
+            _TIMES["L%d_rows" % L] = _TIMES.get("L%d_rows" % L, 0) + Rp
+            _TIMES["L%d_q" % L] = _TIMES.get("L%d_q" % L, 0) + Q
+        return lo_c, act_c
+
+    def warmup(self):
+        """Compile every (L, R, K) shape the packer can produce (K = 16 and 128 option slots)."""
+        for L in self.buckets:
+            for Rp in self.r_buckets[L]:
+                for K in sorted({self.kmax_bucket, 128}):
+                    n = Rp  # Rp full-length sequences -> exactly Rp rows
+                    mk = list(range(1, 1 + (2 if K == self.kmax_bucket else self.kmax_bucket + 1)))
+                    seqs = [{"ids": [self.pad_id + 1] * L, "markers": mk, "qtype": 0} for _ in range(n)]
+                    self._run_packed(seqs, L)
+
+    # --------------------------------------------------------------- protocol
+    def _decide(self, payload) -> np.ndarray:
+        n = int(payload["batch_size"])
+        T = int(payload["seq_len"])
+        ids = np.asarray(payload["input_ids"]).reshape(n, T)
+        lengths = np.asarray(payload["lengths"]).reshape(n)
+        qtypes = np.asarray(payload["question_types"]).reshape(-1)
+        offs = np.asarray(payload["marker_offsets"]).reshape(-1)
+        marks = np.asarray(payload["markers"]).reshape(-1)
+        counts = [int(offs[i + 1] - offs[i]) for i in range(n)] if len(offs) == n + 1 else [0] * n
+        width = max(counts + [1]) + 1
+        out = np.zeros((n, width), dtype=np.float32)
+        seqs, idx = [], []
+        for i in range(n):
+            k = counts[i]
+            mk = [int(x) for x in marks[offs[i]:offs[i + 1]]] if k else [1]  # warmup rows: one dummy marker
+            seqs.append({"ids": ids[i, :int(lengths[i])].tolist(), "markers": mk, "qtype": int(qtypes[i]) if len(qtypes) else 0})
+            idx.append(i)
+        # Choose row lengths: sequences shorter than a threshold bucket Lp are packed together into rows of Lp,
+        # longer ones into their smallest bucket. Lp minimises the estimated device cost (rows x row cost).
+        if self.mix_buckets:
+            by_bucket = self._assign([(i, s) for i, s in zip(idx, seqs)])
+        else:
+            by_bucket = {}
+            for i, s in zip(idx, seqs):
+                by_bucket.setdefault(_bucket(self.buckets, len(s["ids"])), []).append((i, s))
+        for L, items in by_bucket.items():
+            # leave slack: first-fit packing may need a few more rows than tokens/L
+            budget = int(self.rows[L] * L * 0.85)
+            qcap = self._caps(L, self.rows[L], 16)[1]
+            chunk, used = [], 0
+            for item in sorted(items, key=lambda x: -len(x[1]["ids"])):
+                if chunk and (used + len(item[1]["ids"]) > budget or len(chunk) >= qcap):
+                    self._emit(chunk, L, out, counts, width)
+                    chunk, used = [], 0
+                chunk.append(item); used += len(item[1]["ids"])
+            if chunk:
+                self._emit(chunk, L, out, counts, width)
+        return np.ascontiguousarray(out)
+
+    def _row_cost(self, L):
+        # relative device cost of one packed row of length L (linear + attention term; L>=1024 uses windowed attn)
+        return L * (1.0 + min(L, 1024) / 1024.0)
+
+    def _assign(self, items):
+        lens = [len(s["ids"]) for _, s in items]
+        if not items:
+            return {}
+        best = None
+        for Lp in [b for b in self.buckets if b <= 512] or self.buckets[:1]:
+            groups = {}
+            for it, n in zip(items, lens):
+                L = Lp if n <= Lp else _bucket(self.buckets, n)
+                groups.setdefault(L, []).append(it)
+            cost = 0.0
+            for L, g in groups.items():
+                cost += _ffd_rows([len(s["ids"]) for _, s in g], L) * self._row_cost(L)
+            if best is None or cost < best[0]:
+                best = (cost, groups)
+        return best[1]
+
+    def _emit(self, chunk, L, out, counts, width):
+        from laya_neuron.runtime import pack_sequences
+        _, rows = pack_sequences([s for _, s in chunk], L, K=128)
+        if len(rows) > self.rows[L] and len(chunk) > 1:  # did not fit the largest compiled R: split
+            half = len(chunk) // 2
+            self._emit(chunk[:half], L, out, counts, width)
+            self._emit(chunk[half:], L, out, counts, width)
+            return
+        lo, act = self._run_packed([s for _, s in chunk], L)
+        for j, (i, _) in enumerate(chunk):
+            k = counts[i]
+            if k:
+                out[i, :k] = lo[j, :k]
+            out[i, width - 1] = act[j, 0]  # probability of acting (laya act head class 0)
+
+    def submit(self, route: str, response: Any, payload: dict) -> None:
+        import time as _time
+        t0 = _time.perf_counter()
+        if self.closed:
+            response.set_exception(RuntimeError("executor is closed"))
+            return
+        try:
+            if route != "decide":
+                raise ValueError("the Neuron Laya backend serves route 'decide' only; got %r" % route)
+            result = self._decide(payload)
+        except BaseException as error:  # noqa: BLE001 - delivered to the Rust side
+            response.set_exception(error)
+        else:
+            response.set_result(result)
+        if _TIMING:
+            _TIMES["submit_s"] += _time.perf_counter() - t0
+            _TIMES.setdefault("first_t", t0)
+            _TIMES["wall_s"] = _time.perf_counter() - _TIMES["first_t"]
+            _TIMES["batches"] += 1
+            if _TIMES["batches"] % 100 == 0:
+                import sys as _sys
+                print("NEURON_TIMING " + json.dumps({k: round(v, 3) for k, v in _TIMES.items() if k != "first_t"}), file=_sys.stderr,
+                      flush=True)
+
+    def healthy(self) -> bool:
+        return not self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _ffd_rows(lengths, L):
+    """Rows first-fit-decreasing packing needs (same policy as laya_neuron.runtime.pack_sequences)."""
+    fill = []
+    for n in sorted(lengths, reverse=True):
+        for r in range(len(fill)):
+            if fill[r] + n <= L:
+                fill[r] += n
+                break
+        else:
+            fill.append(n)
+    return len(fill)
+
+
+def _bucket(buckets, x):
+    i = bisect.bisect_left(buckets, x)
+    if i == len(buckets):
+        raise ValueError("size %d exceeds the largest bucket %d" % (x, buckets[-1]))
+    return buckets[i]
+
+
+def create_executor(**kwargs) -> NeuronLayaExecutor:
+    config = json.loads(kwargs.get("config_json") or "{}")
+    return NeuronLayaExecutor(kwargs["model_path"], config, kwargs.get("serving_limits"), kwargs.get("model_type", ""))

@@ -5,7 +5,7 @@ use iceoryx2::prelude::*;
 use iceoryx2::service::port_factory::request_response::PortFactory as RequestResponseFactory;
 use infinity_v3_backend_core::{
     Backend, BackendError, Batch, Embeddings, ModelType, Predictions, ServingLimits,
-    ShutdownHandle, TokenPredictions,
+    ShutdownHandle, TokenPredictions, DecisionInput, DecisionOutput,
 };
 use pyo3::prelude::*;
 use serde::Deserialize;
@@ -494,6 +494,36 @@ impl Backend for RemoteBackend {
         }
     }
 
+    fn decide(
+        &self,
+        mut batch: Batch,
+        inputs: Vec<DecisionInput>,
+    ) -> Result<Vec<DecisionOutput>, BackendError> {
+        batch.pooled_indices.clear();
+        batch.raw_indices.clear();
+        let arrays = crate::batch::decision_arrays(&inputs, batch.len())?;
+        let narrow = |values: &[i64]| -> Result<Vec<u32>, BackendError> {
+            values
+                .iter()
+                .map(|&v| u32::try_from(v).map_err(transport_error))
+                .collect()
+        };
+        let (types, offsets, markers) = (
+            narrow(&arrays.question_types)?,
+            narrow(&arrays.marker_offsets)?,
+            narrow(&arrays.markers)?,
+        );
+        match self.0.request(Request::Decide(
+            (&batch).try_into()?,
+            &types,
+            &offsets,
+            &markers,
+        ))? {
+            Response::Decisions(values) => Ok(values),
+            _ => Err(transport_error("unexpected decision response")),
+        }
+    }
+
     fn predict_tokens(&self, _: Batch) -> Result<TokenPredictions, BackendError> {
         Err(BackendError::Inference(
             "Python backend does not support token predictions".into(),
@@ -621,12 +651,33 @@ fn serve_replica(
             Request::Health => backend.health().map(|()| Response::Ready),
             Request::Probe(batch) => {
                 let inputs = batch.pad()?;
-                if backend.classifier {
+                if backend.is_decision() {
+                    let count = inputs.batch_size;
+                    let arrays = crate::batch::decision_arrays(
+                        &vec![DecisionInput::Warmup; count],
+                        count,
+                    )?;
+                    backend
+                        .submit_padded_decide(inputs.with_decisions(arrays))?
+                        .complete()?;
+                } else if backend.is_classifier() {
                     backend.submit_padded_predict(inputs)?.complete()?;
                 } else {
                     backend.submit_padded_embed(inputs)?.complete()?;
                 }
                 Ok(Response::Ready)
+            }
+            Request::Decide(batch, types, offsets, markers) => {
+                let widen = |values: &[u32]| values.iter().map(|&v| i64::from(v)).collect();
+                let arrays = crate::batch::DecisionArrays {
+                    question_types: widen(types),
+                    marker_offsets: widen(offsets),
+                    markers: widen(markers),
+                };
+                backend
+                    .submit_padded_decide(batch.pad()?.with_decisions(arrays))?
+                    .complete()
+                    .map(Response::Decisions)
             }
             Request::Embed(batch) => backend
                 .submit_padded_embed(batch.pad()?)?

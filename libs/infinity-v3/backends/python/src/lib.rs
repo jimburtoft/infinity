@@ -11,12 +11,14 @@ mod executor;
 #[cfg(target_os = "linux")]
 pub mod process;
 
-use batch::{pack_embeddings, pack_predictions, pad_batch, PaddedInputs};
+use batch::{
+    decision_arrays, pack_decisions, pack_embeddings, pack_predictions, pad_batch, PaddedInputs,
+};
 use envelope::{OutputSnapshot, ResponseEnvelope};
 use executor::{Executor, ExecutorConfig};
 use infinity_v3_backend_core::{
-    Backend, BackendError, Batch, Embeddings, Inference, ModelType, Pool, Predictions,
-    TokenPredictions,
+    Backend, BackendError, Batch, DecisionInput, DecisionOutput, Embeddings, Inference, ModelType,
+    Pool, Predictions, TokenPredictions,
 };
 use pyo3::prelude::*;
 use std::path::Path;
@@ -63,6 +65,7 @@ fn parse_config(config: &PythonBackendConfig) -> Result<ParsedConfig, BackendErr
 pub struct PythonBackend {
     executor: Executor,
     classifier: bool,
+    decision: bool,
     admission: Arc<Semaphore>,
 }
 
@@ -107,14 +110,12 @@ impl PythonBackend {
         serving_limits: ServingLimits,
         process_group: Option<ProcessGroupPosition>,
     ) -> Result<Self, BackendError> {
-        let (pool, classifier, model_type) = match model_type {
-            ModelType::Embedding(pool) => (pool, false, "embedding"),
-            ModelType::Classifier => (Pool::Cls, true, "classifier"),
-            ModelType::Decision => {
-                return Err(BackendError::Start(
-                    "Python backend does not support decision models".into(),
-                ))
-            }
+        let (pool, classifier, decision, model_type) = match model_type {
+            ModelType::Embedding(pool) => (pool, false, false, "embedding"),
+            ModelType::Classifier => (Pool::Cls, true, false, "classifier"),
+            // Typed decisions: the router prepares Laya sequences and markers; the plugin
+            // runs the encoder and decision head and returns per-option logits.
+            ModelType::Decision => (Pool::Cls, false, true, "decision"),
         };
         let parsed = parse_config(&config)?;
         let executor = Executor::new(
@@ -134,6 +135,7 @@ impl PythonBackend {
         Ok(Self {
             executor,
             classifier,
+            decision,
             admission: Arc::new(Semaphore::new(1)),
         })
     }
@@ -213,6 +215,29 @@ impl PythonBackend {
         self.submit("embed", Arc::new(inputs), pack_embeddings)
     }
 
+    pub(crate) fn submit_padded_decide(
+        &self,
+        inputs: PaddedInputs,
+    ) -> Result<Inference<Vec<DecisionOutput>>, BackendError> {
+        if !self.decision {
+            return Err(BackendError::Inference(
+                "Python checkpoint is not a decision model".into(),
+            ));
+        }
+        self.submit("decide", Arc::new(inputs), |output, inputs| {
+            let pool = infinity_v3_backend_core::result_memory::global_pool()?;
+            pack_decisions(output, inputs, &pool)
+        })
+    }
+
+    pub(crate) fn is_decision(&self) -> bool {
+        self.decision
+    }
+
+    pub(crate) fn is_classifier(&self) -> bool {
+        self.classifier
+    }
+
     pub(crate) fn submit_padded_predict(
         &self,
         inputs: PaddedInputs,
@@ -229,7 +254,28 @@ impl PythonBackend {
     }
 }
 
+pub(crate) fn pad_decision_batch(
+    batch: &Batch,
+    inputs: &[DecisionInput],
+) -> Result<PaddedInputs, BackendError> {
+    let padded = pad_batch(batch)?;
+    let arrays = decision_arrays(inputs, padded.batch_size)?;
+    Ok(padded.with_decisions(arrays))
+}
+
 impl Backend for PythonBackend {
+    fn decide(
+        &self,
+        batch: Batch,
+        inputs: Vec<DecisionInput>,
+    ) -> Result<Vec<DecisionOutput>, BackendError> {
+        let mut batch = batch;
+        batch.pooled_indices.clear();
+        batch.raw_indices.clear();
+        self.submit_padded_decide(pad_decision_batch(&batch, &inputs)?)?
+            .complete()
+    }
+
     fn submit_embed(&self, batch: Batch) -> Result<Inference<Embeddings>, BackendError> {
         self.submit_padded_embed(pad_batch(&batch)?)
     }
