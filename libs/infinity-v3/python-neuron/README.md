@@ -14,7 +14,7 @@ question type and option-marker positions with the token batch, and the plugin r
 
 - **Sequence packing.** Questions are packed first-fit into rows of a bucket length with block-diagonal attention,
   so no compute is spent on padding to the batch's longest sequence.
-- **Static shapes.** Row lengths (128, 192, 256, 384, 512, then powers of two up to `max_input_length`), packed-row
+- **Static shapes.** Row lengths (128, 256, 1,024, then powers of two up to `max_input_length`), packed-row
   counts and slot capacities are fixed grids. Warmup compiles every reachable shape, so serving never compiles
   (a compile inside the router's inference deadline would fail the replica pool).
 - **Cost planner.** Warmup also times every compiled shape. For each batch the plugin chooses the row lengths with
@@ -74,8 +74,8 @@ the other replicas, load them from the cache.
 |---|---|---|
 | `cores` | all visible | NeuronCores to use; one replica per core |
 | `lnc` | `1` | Logical NeuronCore size (`1`: 8 cores per trn2 device, `2`: 4) |
-| `buckets` | 128, 192, 256, 384, 512, then powers of two up to `max_input_length` | Packed row lengths |
-| `rows` | 64 / 40 / 32 / 24 / 16 at 128 / 192 / 256 / 384 / 512 | Maximum packed rows per forward, per row length |
+| `buckets` | 128, 256, 1024, then powers of two up to `max_input_length` | Packed row lengths. Rows of 1,024+ use bounds-based NKI attention (cost per token independent of how the row is split), so 257-1,024-token sequences share 1,024-token rows |
+| `rows` | 64 / 32 / 16 at 128 / 256 / 1,024 (8 / 4 / 2 at 2,048 / 4,096 / 8,192) | Maximum packed rows per forward, per row length |
 | `r_step` | `8` | Packed-row bucket step above 12 rows (1, 2, 3, 4, 6, 8, 12 below) |
 | `planner` | `"cost"` | `"cost"`: measured-cost row plan; `"bucket"`: each sequence in its smallest row length |
 | `swa_kernel` | `true` | Fused sliding-window NKI kernel at row lengths >= 1,024 |
