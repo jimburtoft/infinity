@@ -485,6 +485,81 @@ def create_executor(**kwargs):
     }
 
     #[test]
+    fn decide_route_passes_markers_and_rejects_malformed_rows() {
+        install_module(
+            "_infinity_decide_test",
+            r#"
+PROTOCOL_VERSION = 1
+import json
+import numpy as np
+
+class Executor:
+    def __init__(self, width):
+        self.width = width
+    def submit(self, route, response, payload):
+        assert route == "decide", route
+        n = int(payload["batch_size"])
+        offsets = payload["marker_offsets"]
+        markers = payload["markers"]
+        qtypes = payload["question_types"]
+        width = self.width or (max(int(offsets[i + 1] - offsets[i]) for i in range(n)) + 1)
+        out = np.zeros((n, width), dtype=np.float32)
+        for i in range(n):
+            for j, m in enumerate(markers[offsets[i]:offsets[i + 1]]):
+                out[i, j] = float(m) + 10.0 * float(qtypes[i])
+            out[i, width - 1] = 0.5 + i
+        response.set_result(out)
+    def healthy(self):
+        return True
+    def close(self):
+        pass
+
+def create_executor(**kwargs):
+    return Executor(json.loads(kwargs["config_json"]).get("width", 0))
+"#,
+        );
+        let inputs = || {
+            vec![
+                DecisionInput::Laya {
+                    question_type: 1,
+                    markers: vec![1],
+                },
+                DecisionInput::Laya {
+                    question_type: 2,
+                    markers: vec![1, 2],
+                },
+            ]
+        };
+        for (width, ok) in [(0, true), (2, false)] {
+            let config = serde_json::json!({"backend": "_infinity_decide_test:create_executor", "width": width});
+            let backend = PythonBackend::new_with_dispatch(
+                Path::new("."),
+                "float32",
+                ModelType::Decision,
+                0,
+                PythonBackendConfig {
+                    config: Some(config.to_string()),
+                },
+                serving_limits(),
+                Some(ProcessGroupPosition::SINGLE),
+            )
+            .unwrap();
+            let result = backend.decide(batch(), inputs());
+            if ok {
+                let out = result.unwrap();
+                assert_eq!(out.len(), 2);
+                assert_eq!(out[0].logits, vec![11.0]);
+                assert_eq!(out[1].logits, vec![21.0, 22.0]);
+                assert_eq!(out[1].action_probability, 1.5);
+            } else {
+                // a row too narrow for its markers is a request error, not a panic
+                assert!(matches!(result, Err(BackendError::Inference(_))));
+            }
+            backend.shutdown();
+        }
+    }
+
+    #[test]
     fn capability_discovery_uses_defaults_and_plugin_hook() {
         let default = PythonBackend::discover_capabilities(&config()).unwrap();
         assert_eq!(default, (1, false));
