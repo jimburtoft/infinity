@@ -6,10 +6,10 @@
     result = agent.predict(state, questions)        # same answer dict as laya.Agent.predict
 
 Runs on one NeuronCore (LNC=2 by default). For full-device throughput run one process per core
-(`NEURON_RT_VISIBLE_CORES`), e.g. with working/shared_tools/dp_cores.
+(`NEURON_RT_VISIBLE_CORES`).
 Config: static buckets, fp32-erf GELU, per-layer compile, head row selection.
 Attention: compiled explicit fp32 softmax for L < 1024; nkilib attention_cte (bounds) for global + head layers and
-128-tile band attention for sliding layers at L >= 1024.
+a fused NKI banded-attention kernel for the sliding layers at L >= 1024 (swa_kernel=False: 128-tile band in PyTorch).
 precision="bf16_resid32" (default): bf16 weights and matmul inputs, fp32 residual stream / LayerNorm / GeGLU product.
 It passes the accuracy gate at every length 128-8192 in both LNC modes, at 0-3.5 % below plain bf16.
 "bf16" and "fp32_matmult" remain available.
@@ -30,7 +30,8 @@ _ROW_CAP = {"2": {128: 64, 256: 32, 512: 16, 1024: 8, 2048: 4, 4096: 4, 8192: 4}
 
 class NeuronAgent:
     def __init__(self, path, l_buckets=None, n_buckets=(1, 2, 4, 8, 16, 32, 64), k_buckets=(16, 128),
-                 window_min_len=1024, nki_min_len=1024, device="neuron", precision="bf16_resid32", max_len=None):
+                 window_min_len=1024, nki_min_len=1024, device="neuron", precision="bf16_resid32", max_len=None,
+                 swa_kernel=True):
         os.environ.setdefault("USE_TF", "0")
         lnc = os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2")
         if precision == "auto":
@@ -62,7 +63,8 @@ class NeuronAgent:
         attn = "nki" if max(l_buckets) >= nki_min_len else "explicit"
         fwd = NeuronDecisionForward(model, attn=attn, gelu_impl="erf_fp32", nki_min_len=nki_min_len).eval().to(device)
         compile_fn = lambda f: torch.compile(f, backend="neuron", dynamic=False, fullgraph=True)  # noqa: E731
-        self.forward = LayerwiseForward(fwd, compile_fn, window_min_len=window_min_len, head_select=True)
+        self.forward = LayerwiseForward(fwd, compile_fn, window_min_len=window_min_len, head_select=True,
+                                        swa_kernel=swa_kernel and max(l_buckets) >= window_min_len)
         self.forward.resid_fp32 = precision == "bf16_resid32"
         self.runner = BucketedRunner(self.agent, self.forward, device=device, l_buckets=l_buckets,
                                      n_buckets=n_buckets, k_buckets=k_buckets, row_cap=_ROW_CAP.get(lnc, _ROW_CAP["2"]))

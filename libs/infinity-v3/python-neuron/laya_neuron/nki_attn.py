@@ -3,8 +3,8 @@
 Each query i attends to keys j with bound_min[i] <= j < bound_max[i]:
   global layers : [0, n_valid)
   sliding layers: [max(0, i - r), min(n_valid, i + r + 1))   (r = 64; HF band |i - j| <= r)
-That expresses key padding and the symmetric band exactly, so no attn_mask is needed (L0035).
-The bounds path requires scale == 1.0, so the softmax scale is folded into q (football padded_attention pattern).
+That expresses key padding and the symmetric band exactly, so no attn_mask is needed.
+The bounds path requires scale == 1.0, so the softmax scale is folded into q.
 Padded query rows (i >= n_valid) get [0, n_valid) so they stay finite; their outputs are never read.
 """
 import os
