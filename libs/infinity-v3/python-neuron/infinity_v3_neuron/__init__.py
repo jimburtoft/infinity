@@ -19,9 +19,9 @@ One child process per NeuronCore (`process_groups`), each pinned with `NEURON_RT
 Config keys (all optional):
     cores            NeuronCores to use (default: all visible; one replica per core)
     lnc              logical NeuronCore size, 1 or 2 (default 1 on trn2: 8 cores per device)
-    buckets          row lengths to pack into (default 128,192,256,384,512, then powers of two up to
-                     max_input_length). The intermediate 192/384 buckets keep a sequence a few tokens over a
-                     power of two from running at twice its length.
+    buckets          row lengths to pack into (default 128, 256, then 1024 and powers of two up to
+                     max_input_length). Rows of 1024+ use bounds-based attention kernels whose cost per token does not
+                     depend on how the row is split, so sequences of 257-1024 tokens share 1024-token rows.
     rows             packed rows per forward, per bucket length, e.g. {"128": 64, "512": 16}
     r_step           packed-row bucket step above 12 rows (default 8); below that 1,2,3,4,6,8,12
     planner          "cost" (default): per batch, pick the row lengths with the lowest device cost measured at
@@ -106,8 +106,13 @@ class NeuronLayaExecutor:
         max_len = int((serving_limits or {}).get("max_input_length") or 512)
         agent = laya.load(model_path, device="cpu", vegaml=False)
         self.pad_id = agent.tok.pad_token_id
-        buckets = config.get("buckets") or [b for b in (128, 192, 256, 384, 512, 1024, 2048, 4096, 8192) if b < max_len] + [
-            max(128, ((max_len + 127) // 128) * 128)]
+        # Row lengths: two short dense rows (128, 256), then 1,024 and up on the bounds kernels. A 1,024-token row
+        # costs the same per token however it is split into sequences, and less per token than a dense 512 row,
+        # so everything between 257 and 1,024 tokens pads up to 1,024 instead of compiling 384 / 512 grids.
+        long_top = 1024
+        while long_top < max_len:
+            long_top *= 2
+        buckets = config.get("buckets") or [128, 256] + [b for b in (1024, 2048, 4096, 8192) if b <= long_top]
         self.buckets = sorted({int(b) for b in buckets})
         rows = {int(k): int(v) for k, v in (config.get("rows") or {}).items()}
         self.rows = {L: rows.get(L, _DEFAULT_ROWS.get(L, 2)) for L in self.buckets}
@@ -147,7 +152,7 @@ class NeuronLayaExecutor:
         """Static slot / question capacity for (L, R, K)."""
         q_per_row = max(1, L // _MIN_TOKENS_PER_Q)
         Qp = Rp * q_per_row
-        Sp = q_per_row * (1 + K)
+        Sp = min(q_per_row * (1 + K), L)  # every slot is a distinct token of the row
         return Sp, Qp
 
     def _run_packed(self, seqs, L):
@@ -264,7 +269,7 @@ class NeuronLayaExecutor:
         ("bucket" planner: smallest bucket per sequence only)."""
         if not items:
             return []
-        cands = [None] + ([b for b in self.buckets if b <= 512] if self.planner == "cost" else [])
+        cands = [None] + ([b for b in self.buckets if b <= 1024] if self.planner == "cost" else [])
         best = None
         for Lp in cands:
             groups = {}
