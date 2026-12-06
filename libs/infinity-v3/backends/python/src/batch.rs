@@ -239,7 +239,9 @@ pub(crate) fn decision_arrays(
 ) -> Result<DecisionArrays, BackendError> {
     let invalid = |message: &str| BackendError::Inference(message.into());
     if inputs.len() != batch_size {
-        return Err(invalid("Python backend decision inputs do not match the batch"));
+        return Err(invalid(
+            "Python backend decision inputs do not match the batch",
+        ));
     }
     let mut question_types = Vec::with_capacity(batch_size);
     let mut marker_offsets = Vec::with_capacity(batch_size + 1);
@@ -259,11 +261,7 @@ pub(crate) fn decision_arrays(
                 }
             }
             DecisionInput::Warmup => question_types.push(0),
-            _ => {
-                return Err(invalid(
-                    "Python backend supports only Laya typed decisions",
-                ))
-            }
+            _ => return Err(invalid("Python backend supports only Laya typed decisions")),
         }
         marker_offsets.push(i64::try_from(markers.len()).map_err(|_| invalid("marker overflow"))?);
     }
@@ -307,27 +305,43 @@ pub(crate) fn pack_decisions(
     result
         .try_reserve_exact(rows)
         .map_err(|error| BackendError::Overloaded(error.to_string()))?;
-    for index in 0..rows {
-        let start = inputs.marker_offsets[index] as usize;
-        let end = inputs.marker_offsets[index + 1] as usize;
-        let count = end - start;
-        if count + 1 > width {
+    if width == 0 || inputs.marker_offsets.len() != rows + 1 {
+        return Err(invalid(format!(
+            "Python backend decision output width {width} or marker offsets {} do not match {rows} rows",
+            inputs.marker_offsets.len()
+        )));
+    }
+    for (index, bounds) in inputs.marker_offsets.windows(2).enumerate() {
+        let (Ok(start), Ok(end)) = (usize::try_from(bounds[0]), usize::try_from(bounds[1])) else {
             return Err(invalid(format!(
-                "Python backend decision row {index} has width {width}; needs {}",
-                count + 1
+                "negative marker offset in decision row {index}"
             )));
-        }
-        let row = &values[index * width..(index + 1) * width];
+        };
+        let Some(count) = end.checked_sub(start).filter(|count| *count < width) else {
+            return Err(invalid(format!(
+                "Python backend decision row {index} has width {width}; markers {start}..{end} do not fit"
+            )));
+        };
+        let Some(row) = values.get(index * width..(index + 1) * width) else {
+            return Err(invalid(format!(
+                "Python backend decision output is missing row {index}"
+            )));
+        };
+        let (Some(head), Some(&action_probability)) = (row.get(..count), row.last()) else {
+            return Err(invalid(format!(
+                "Python backend decision row {index} is malformed"
+            )));
+        };
         let bytes = count * std::mem::size_of::<f32>();
         let memory = pool.reserve(bytes)?;
         let mut logits = Vec::new();
         logits
             .try_reserve_exact(count)
             .map_err(|error| BackendError::Overloaded(error.to_string()))?;
-        logits.extend_from_slice(&row[..count]);
+        logits.extend_from_slice(head);
         result.push(DecisionOutput {
             logits,
-            action_probability: row[width - 1],
+            action_probability,
             memory: Some(memory),
         });
     }

@@ -4,8 +4,8 @@ use iceoryx2::port::{client::Client, listener::Listener, notifier::Notifier, ser
 use iceoryx2::prelude::*;
 use iceoryx2::service::port_factory::request_response::PortFactory as RequestResponseFactory;
 use infinity_v3_backend_core::{
-    Backend, BackendError, Batch, Embeddings, ModelType, Predictions, ServingLimits,
-    ShutdownHandle, TokenPredictions, DecisionInput, DecisionOutput,
+    Backend, BackendError, Batch, DecisionInput, DecisionOutput, Embeddings, ModelType,
+    Predictions, ServingLimits, ShutdownHandle, TokenPredictions,
 };
 use pyo3::prelude::*;
 use serde::Deserialize;
@@ -653,10 +653,8 @@ fn serve_replica(
                 let inputs = batch.pad()?;
                 if backend.is_decision() {
                     let count = inputs.batch_size;
-                    let arrays = crate::batch::decision_arrays(
-                        &vec![DecisionInput::Warmup; count],
-                        count,
-                    )?;
+                    let arrays =
+                        crate::batch::decision_arrays(&vec![DecisionInput::Warmup; count], count)?;
                     backend
                         .submit_padded_decide(inputs.with_decisions(arrays))?
                         .complete()?;

@@ -23,8 +23,9 @@ Config keys (all optional):
                      max_input_length). The intermediate 192/384 buckets keep a sequence a few tokens over a
                      power of two from running at twice its length.
     rows             packed rows per forward, per bucket length, e.g. {"128": 64, "512": 16}
-    r_step           packed-row bucket step above 8 rows (default 8)
-    mix_buckets      cost-based choice of a shared packing length across buckets (default false)
+    r_step           packed-row bucket step above 12 rows (default 8); below that 1,2,3,4,6,8,12
+    planner          "cost" (default): per batch, pick the row lengths with the lowest device cost measured at
+                     warmup (short sequences may share longer rows); "bucket": each sequence in its smallest bucket
     warmup           compile every static shape before serving (default true). Warmup takes about 11 min
                      cold for the default buckets with one replica; replicas share the compile cache.
 
@@ -35,6 +36,7 @@ from __future__ import annotations
 import bisect
 import json
 import os
+import time
 from typing import Any
 
 import numpy as np
@@ -44,10 +46,10 @@ PROTOCOL_VERSION = 1
 _DEFAULT_ROWS = {128: 64, 192: 40, 256: 32, 384: 24, 512: 16, 1024: 16, 2048: 8, 4096: 4, 8192: 2}
 # Static shape grid. For a bucket length L and packed rows R, the slot / question capacities are fixed functions of
 # (R, L) so every reachable forward is one of a handful of shapes that warmup compiles ahead of serving: a cold
-# neuronx-cc compile (30-90 s) inside Infinity's 60 s inference deadline would fail the replica pool.
-_MIN_TOKENS_PER_Q = 32
+# neuronx-cc compile inside Infinity's 60 s inference deadline would fail the replica pool.
+_MIN_TOKENS_PER_Q = 32  # a Laya sequence is >= ~40 tokens ([CLS] head [SEP] markers [SEP] state [SEP])
 _TIMING = os.environ.get("INFINITY_NEURON_TIMING", "0") == "1"
-_TIMES = {"batches": 0, "calls": 0, "rows": 0, "q": 0, "submit_s": 0.0, "device_s": 0.0, "host_pack_s": 0.0}   # a Laya sequence is >= ~40 tokens ([CLS] head [SEP] markers [SEP] state [SEP])
+_TIMES = {"batches": 0, "calls": 0, "rows": 0, "q": 0, "submit_s": 0.0, "device_s": 0.0, "host_pack_s": 0.0}
 
 
 def _visible_cores(config: dict) -> int:
@@ -79,8 +81,8 @@ def process_groups(config_json: str):
     config = json.loads(config_json or "{}")
     lnc = int(config.get("lnc", 1))
     n = _visible_cores(config)
-    return [{"env": {"NEURON_RT_VISIBLE_CORES": str(i * lnc) if lnc == 1 else "%d-%d" % (i * lnc, i * lnc + lnc - 1),
-                     "NEURON_LOGICAL_NC_CONFIG": str(lnc)},
+    # NEURON_RT_VISIBLE_CORES indexes logical cores at the process's LNC: child i owns logical core i
+    return [{"env": {"NEURON_RT_VISIBLE_CORES": str(i), "NEURON_LOGICAL_NC_CONFIG": str(lnc)},
              "devices": [0]} for i in range(n)]
 
 
@@ -122,10 +124,11 @@ class NeuronLayaExecutor:
         # Packed-row buckets: powers of two up to 8, then steps of `r_step` (padding a 33-row batch to 64 doubles
         # device work; device time is ~95% of a replica's busy time).
         r_step = int(config.get("r_step", 8))
-        self.mix_buckets = bool(config.get("mix_buckets", False))
-        self.r_buckets = {L: sorted({r for r in (1, 2, 4, 8) if r <= self.rows[L]} |
+        self.planner = config.get("planner", "cost")  # "cost": measured-cost row plan; "bucket": smallest bucket
+        self.r_buckets = {L: sorted({r for r in (1, 2, 3, 4, 6, 8, 12) if r <= self.rows[L]} |
                                     set(range(r_step, self.rows[L] + 1, r_step)) | {self.rows[L]})
                           for L in self.buckets}
+        self.cost = {}  # (L, R) -> measured device ms (warmup); falls back to a linear model
         self.closed = False
         if config.get("warmup", True):
             self.warmup()
@@ -196,6 +199,13 @@ class NeuronLayaExecutor:
                     mk = list(range(1, 1 + (2 if K == self.kmax_bucket else self.kmax_bucket + 1)))
                     seqs = [{"ids": [self.pad_id + 1] * L, "markers": mk, "qtype": 0} for _ in range(n)]
                     self._run_packed(seqs, L)
+                    if K == self.kmax_bucket:  # time the loaded graph: the planner's cost table
+                        ts = []
+                        for _ in range(3):
+                            t0 = time.perf_counter()
+                            self._run_packed(seqs, L)
+                            ts.append(time.perf_counter() - t0)
+                        self.cost[(L, Rp)] = sorted(ts)[1]
 
     # --------------------------------------------------------------- protocol
     def _decide(self, payload) -> np.ndarray:
@@ -215,47 +225,59 @@ class NeuronLayaExecutor:
             mk = [int(x) for x in marks[offs[i]:offs[i + 1]]] if k else [1]  # warmup rows: one dummy marker
             seqs.append({"ids": ids[i, :int(lengths[i])].tolist(), "markers": mk, "qtype": int(qtypes[i]) if len(qtypes) else 0})
             idx.append(i)
-        # Choose row lengths: sequences shorter than a threshold bucket Lp are packed together into rows of Lp,
-        # longer ones into their smallest bucket. Lp minimises the estimated device cost (rows x row cost).
-        if self.mix_buckets:
-            by_bucket = self._assign([(i, s) for i, s in zip(idx, seqs)])
-        else:
-            by_bucket = {}
-            for i, s in zip(idx, seqs):
-                by_bucket.setdefault(_bucket(self.buckets, len(s["ids"])), []).append((i, s))
-        for L, items in by_bucket.items():
-            # leave slack: first-fit packing may need a few more rows than tokens/L
-            budget = int(self.rows[L] * L * 0.85)
-            qcap = self._caps(L, self.rows[L], 16)[1]
-            chunk, used = [], 0
-            for item in sorted(items, key=lambda x: -len(x[1]["ids"])):
-                if chunk and (used + len(item[1]["ids"]) > budget or len(chunk) >= qcap):
-                    self._emit(chunk, L, out, counts, width)
-                    chunk, used = [], 0
-                chunk.append(item); used += len(item[1]["ids"])
-            if chunk:
-                self._emit(chunk, L, out, counts, width)
+        for L, chunk in self._plan(list(zip(idx, seqs))):
+            self._emit(chunk, L, out, counts, width)
         return np.ascontiguousarray(out)
 
-    def _row_cost(self, L):
-        # relative device cost of one packed row of length L (linear + attention term; L>=1024 uses windowed attn)
-        return L * (1.0 + min(L, 1024) / 1024.0)
+    def _shape_cost(self, L, R):
+        c = self.cost.get((L, R))
+        return c if c is not None else R * L * (1.0 + L / 1024.0)  # untimed shapes: relative linear model
 
-    def _assign(self, items):
-        lens = [len(s["ids"]) for _, s in items]
+    def _chunks(self, items, L):
+        """First-fit-decreasing rows of L, cut into forwards of at most rows[L] rows (and the question cap).
+        Returns ([(L, chunk)], estimated cost)."""
+        qcap = self._caps(L, self.rows[L], 16)[1]
+        rows, fill = [], []
+        for it in sorted(items, key=lambda x: -len(x[1]["ids"])):
+            n = len(it[1]["ids"])
+            for r in range(len(rows)):
+                if fill[r] + n <= L:
+                    rows[r].append(it); fill[r] += n
+                    break
+            else:
+                rows.append([it]); fill.append(n)
+        plan, cost, cur, nq = [], 0.0, [], 0
+        for r in rows:
+            if cur and (len(cur) >= self.rows[L] or nq + len(r) > qcap):
+                plan.append((L, [it for row in cur for it in row]))
+                cost += self._shape_cost(L, _bucket(self.r_buckets[L], len(cur)))
+                cur, nq = [], 0
+            cur.append(r); nq += len(r)
+        if cur:
+            plan.append((L, [it for row in cur for it in row]))
+            cost += self._shape_cost(L, _bucket(self.r_buckets[L], len(cur)))
+        return plan, cost
+
+    def _plan(self, items):
+        """Choose row lengths for a batch. Each candidate threshold Lp packs every sequence of <= Lp tokens into rows
+        of Lp and longer ones into their smallest bucket; the plan with the lowest measured device cost wins
+        ("bucket" planner: smallest bucket per sequence only)."""
         if not items:
-            return {}
+            return []
+        cands = [None] + ([b for b in self.buckets if b <= 512] if self.planner == "cost" else [])
         best = None
-        for Lp in [b for b in self.buckets if b <= 512] or self.buckets[:1]:
+        for Lp in cands:
             groups = {}
-            for it, n in zip(items, lens):
-                L = Lp if n <= Lp else _bucket(self.buckets, n)
+            for it in items:
+                n = len(it[1]["ids"])
+                L = Lp if (Lp is not None and n <= Lp) else _bucket(self.buckets, n)
                 groups.setdefault(L, []).append(it)
-            cost = 0.0
+            plan, cost = [], 0.0
             for L, g in groups.items():
-                cost += _ffd_rows([len(s["ids"]) for _, s in g], L) * self._row_cost(L)
+                p, c = self._chunks(g, L)
+                plan += p; cost += c
             if best is None or cost < best[0]:
-                best = (cost, groups)
+                best = (cost, plan)
         return best[1]
 
     def _emit(self, chunk, L, out, counts, width):
@@ -302,19 +324,6 @@ class NeuronLayaExecutor:
 
     def close(self) -> None:
         self.closed = True
-
-
-def _ffd_rows(lengths, L):
-    """Rows first-fit-decreasing packing needs (same policy as laya_neuron.runtime.pack_sequences)."""
-    fill = []
-    for n in sorted(lengths, reverse=True):
-        for r in range(len(fill)):
-            if fill[r] + n <= L:
-                fill[r] += n
-                break
-        else:
-            fill.append(n)
-    return len(fill)
 
 
 def _bucket(buckets, x):

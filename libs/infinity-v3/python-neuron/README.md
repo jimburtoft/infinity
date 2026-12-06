@@ -1,0 +1,90 @@
+# infinity-v3-neuron: AWS Trainium2 backend for Laya typed decisions
+
+A [Python backend](../docs/python-backend.md) plugin that serves
+[Laya](https://huggingface.co/convaiinnovations/laya) typed decisions (`/v1/systemone`) on AWS Trainium2
+NeuronCores. Infinity keeps the HTTP API, tokenization, Laya prompt building, batching and answer decoding; the
+plugin runs the ModernBERT encoder and the Laya decision head with PyTorch Native
+(`torch.compile(backend="neuron")`), one replica per NeuronCore.
+
+It needs the `decide` route added to the Python backend (`ModelType::Decision`): the router passes each sequence's
+question type and option-marker positions with the token batch, and the plugin returns
+`[logits..., action_probability]` per sequence.
+
+## What the plugin does
+
+- **Sequence packing.** Questions are packed first-fit into rows of a bucket length with block-diagonal attention,
+  so no compute is spent on padding to the batch's longest sequence.
+- **Static shapes.** Row lengths (128, 192, 256, 384, 512, then powers of two up to `max_input_length`), packed-row
+  counts and slot capacities are fixed grids. Warmup compiles every reachable shape, so serving never compiles
+  (a compile inside the router's inference deadline would fail the replica pool).
+- **Cost planner.** Warmup also times every compiled shape. For each batch the plugin chooses the row lengths with
+  the lowest measured device time (short sequences may share a longer row).
+- **Numerics.** bf16 weights with an fp32 residual stream (LayerNorm, residual adds, GeGLU product). It passes the
+  same three-way accuracy gate (against CPU FP32 and CPU bf16 autocast) as the in-process port.
+- **Long context.** At 1,024 tokens and above: NKI Library `attention_cte` with per-segment bounds for the global
+  layers, and a fused banded-attention NKI kernel for the sliding-window layers.
+
+## Requirements
+
+- A Trainium2 instance (`trn2.3xlarge`: 8 physical NeuronCores) on the AWS Neuron SDK 2.34 DLAMI. Use its
+  torch-neuronx venv: `/opt/aws_neuronx_venv_torch_neuronx_2_14_3_1`.
+- `laya==0.5.10` and `transformers==5.24.1` (for the checkpoint loader), installed next to the venv.
+- The router built with the Python backend.
+
+## Build and install
+
+```bash
+# router (Rust toolchain from rust-toolchain.toml)
+cd libs/infinity-v3
+cargo build --release --locked -p infinity_v3-router --no-default-features --features python-backend,http
+
+# plugin + the Python backend package, into a side directory so the DLAMI venv is unchanged
+source /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1/bin/activate
+pip install --target ~/xpkgs_inf --no-deps ./python ./python-neuron
+pip install --target ~/xpkgs --no-deps "laya==0.5.10" "transformers==5.24.1" "tokenizers>=0.23.1,<0.24" regex
+```
+
+## Serve
+
+```bash
+export PYTHONPATH=~/xpkgs_inf:~/xpkgs INFINITY_PYTHONPATH=~/xpkgs_inf:~/xpkgs USE_TF=0
+export TORCH_NEURONX_NEFF_CACHE_DIR=~/neff_cache     # compiled graphs persist across restarts
+./target/release/infinity_v3 --model-id /models/laya --served-model-name laya \
+  --backend python-backend --python-config '{"backend":"neuron","cores":8,"lnc":1}' \
+  --dtype bfloat16 --max-batch-tokens 32768 --max-concurrent-requests 4096 --port 8000
+```
+
+```bash
+curl -s localhost:8000/v1/systemone -H 'Content-Type: application/json' -d '{
+  "model": "laya",
+  "state": "Hi, we were billed twice for March. Please refund the duplicate today or we will cancel our plan.",
+  "questions": {
+    "department": {"type": "choice", "instructions": "Which department should handle this?",
+                   "criteria": {"billing": "invoices, payments, refunds", "technical": "bugs, outages, system errors",
+                                "other": "everything else"}},
+    "churn": {"type": "noul", "instructions": "Does the user threaten to cancel or leave?"}}}'
+```
+
+The first start compiles every shape on one replica at a time and stores them in the NEFF cache. Later starts, and
+the other replicas, load them from the cache.
+
+## Configuration (`--python-config` keys)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cores` | all visible | NeuronCores to use; one replica per core |
+| `lnc` | `1` | Logical NeuronCore size (`1`: 8 cores per trn2 device, `2`: 4) |
+| `buckets` | 128, 192, 256, 384, 512, then powers of two up to `max_input_length` | Packed row lengths |
+| `rows` | 64 / 40 / 32 / 24 / 16 at 128 / 192 / 256 / 384 / 512 | Maximum packed rows per forward, per row length |
+| `r_step` | `8` | Packed-row bucket step above 12 rows (1, 2, 3, 4, 6, 8, 12 below) |
+| `planner` | `"cost"` | `"cost"`: measured-cost row plan; `"bucket"`: each sequence in its smallest row length |
+| `swa_kernel` | `true` | Fused sliding-window NKI kernel at row lengths >= 1,024 |
+| `warmup` | `true` | Compile and time every shape before serving |
+
+Set `INFINITY_NEURON_TIMING=1` to log per-replica device and host time every 100 batches.
+
+## Limits
+
+- Laya typed decisions only (the `decide` route). Embeddings and other model types are rejected.
+- Text checkpoints (`convaiinnovations/laya` and its `multilingual/` sub-checkpoint). Image, audio and video
+  inputs are not supported.
