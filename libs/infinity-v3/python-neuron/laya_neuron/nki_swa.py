@@ -1,4 +1,4 @@
-# source: new (laya Task 030, 2026-12-05); borrows the range_select bounds idiom of
+# Borrows the range_select bounds idiom of
 #         nkilib.core.attention.attention_cte (nki 0.8.0) and the P^T-transpose PV pattern of
 #         nkilib.experimental.attention.swa_fused_cte
 """Fused bidirectional sliding-window (banded) attention for the ModernBERT encoder (inference, d = 64).

@@ -150,7 +150,7 @@ class NeuronDecisionForward(nn.Module):
         self.head_H = model.head.layers[0].self_attn.num_heads
 
     # ------------------------------------------------------------------ encoder
-    rope_fp32 = os.environ.get("LAYA_ROPE_FP32", "0") == "1"  # diagnostic / fix candidate (Task 025)
+    rope_fp32 = os.environ.get("LAYA_ROPE_FP32", "0") == "1"  # diagnostic: fp32 RoPE tables
 
     def _rope(self, L, device, dtype):
         pos = torch.arange(L, device=device, dtype=torch.float32)
@@ -261,7 +261,7 @@ class NeuronDecisionForward(nn.Module):
         return logits, act.float()
 
 
-# ---------------------------------------------------------------------------------------- granularity (N11)
+# ---------------------------------------------------------------------------------------- per-layer compile
 def _ln(x, w, eps):
     return F.layer_norm(x, (x.shape[-1],), w, None, eps)
 
@@ -304,7 +304,8 @@ def encoder_layer_fn(h, keep, cos, sin, ln1, wqkv, wo, ln2, wi, wo2, H: int, D: 
 
 
 class LayerwiseForward(nn.Module):
-    """N11 arm: embeddings / per-layer / head as separately compiled callables."""
+    """Embeddings, each encoder layer and the decision head as separately compiled callables (one graph per
+    layer type and bucket instead of one whole-model graph)."""
 
     def __init__(self, inner: NeuronDecisionForward, compile_fn, window_min_len=10 ** 9, softmax="explicit",
                  head_select=False, softmax_min_len=0, swa_kernel=False):
