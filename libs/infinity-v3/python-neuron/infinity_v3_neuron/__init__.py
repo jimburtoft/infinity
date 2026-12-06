@@ -106,13 +106,14 @@ class NeuronLayaExecutor:
         max_len = int((serving_limits or {}).get("max_input_length") or 512)
         agent = laya.load(model_path, device="cpu", vegaml=False)
         self.pad_id = agent.tok.pad_token_id
-        # Row lengths: two short dense rows (128, 256), then 1,024 and up on the bounds kernels. A 1,024-token row
+        # Row lengths: short dense rows (128, 192, 256), then 1,024 and up on the bounds kernels. A 1,024-token row
         # costs the same per token however it is split into sequences, and less per token than a dense 512 row,
         # so everything between 257 and 1,024 tokens pads up to 1,024 instead of compiling 384 / 512 grids.
         long_top = 1024
         while long_top < max_len:
             long_top *= 2
-        buckets = config.get("buckets") or [128, 256] + [b for b in (1024, 2048, 4096, 8192) if b <= long_top]
+        # 192 stays: sequences a few tokens over 128 would otherwise pay for a whole 256-token row.
+        buckets = config.get("buckets") or [128, 192, 256] + [b for b in (1024, 2048, 4096, 8192) if b <= long_top]
         self.buckets = sorted({int(b) for b in buckets})
         rows = {int(k): int(v) for k, v in (config.get("rows") or {}).items()}
         self.rows = {L: rows.get(L, _DEFAULT_ROWS.get(L, 2)) for L in self.buckets}
@@ -139,6 +140,10 @@ class NeuronLayaExecutor:
             self.warmup()
         for k in _TIMES:
             _TIMES[k] = 0 if isinstance(_TIMES[k], int) else 0.0
+        if _TIMING:  # the planner's measured cost table (ms per forward, by row length and row count)
+            import sys as _sys
+            print("NEURON_COST " + json.dumps({"%d,%d" % k: round(1e3 * v, 2) for k, v in sorted(self.cost.items())}),
+                  file=_sys.stderr, flush=True)
 
     # --------------------------------------------------------------- packing
     def _pack(self, seqs, L, R):
@@ -192,6 +197,8 @@ class NeuronLayaExecutor:
             _TIMES["rows"] += Rp
             _TIMES["q"] += Q
             _TIMES["L%d_rows" % L] = _TIMES.get("L%d_rows" % L, 0) + Rp
+            _TIMES["L%d_calls" % L] = _TIMES.get("L%d_calls" % L, 0) + 1
+            _TIMES["L%d_dev_s" % L] = _TIMES.get("L%d_dev_s" % L, 0.0) + (t2 - t1)
             _TIMES["L%d_q" % L] = _TIMES.get("L%d_q" % L, 0) + Q
         return lo_c, act_c
 
@@ -264,23 +271,37 @@ class NeuronLayaExecutor:
         return plan, cost
 
     def _plan(self, items):
-        """Choose row lengths for a batch. Each candidate threshold Lp packs every sequence of <= Lp tokens into rows
-        of Lp and longer ones into their smallest bucket; the plan with the lowest measured device cost wins
-        ("bucket" planner: smallest bucket per sequence only)."""
+        """Choose row lengths for a batch with the device costs measured at warmup.
+
+        Each sequence has a length class (its smallest bucket). Every class may run in rows of its own length or of
+        any longer bucket (up to 1,024 tokens, where the bounds kernels make longer rows cost the same per token);
+        all class -> row-length maps that never send two classes "past" each other are tried and the cheapest
+        plan wins. "bucket" planner: each class in its own rows only."""
         if not items:
             return []
-        cands = [None] + ([b for b in self.buckets if b <= 1024] if self.planner == "cost" else [])
+        import itertools
+        by_class = {}
+        for it in items:
+            by_class.setdefault(_bucket(self.buckets, len(it[1]["ids"])), []).append(it)
+        classes = sorted(by_class)
+        if self.planner != "cost":
+            options = [[c] for c in classes]
+        else:
+            top = max([b for b in self.buckets if b <= 1024] or self.buckets[:1])
+            options = [[b for b in self.buckets if c <= b <= max(c, top)] for c in classes]
         best = None
-        for Lp in cands:
+        for targets in itertools.product(*options):
+            if any(t2 < t1 for t1, t2 in zip(targets, targets[1:])):
+                continue  # monotone maps only: a longer class never runs in shorter rows than a shorter class
             groups = {}
-            for it in items:
-                n = len(it[1]["ids"])
-                L = Lp if (Lp is not None and n <= Lp) else _bucket(self.buckets, n)
-                groups.setdefault(L, []).append(it)
+            for c, t in zip(classes, targets):
+                groups.setdefault(t, []).extend(by_class[c])
             plan, cost = [], 0.0
             for L, g in groups.items():
-                p, c = self._chunks(g, L)
-                plan += p; cost += c
+                p, c_ = self._chunks(g, L)
+                plan += p; cost += c_
+                if best is not None and cost >= best[0]:
+                    break
             if best is None or cost < best[0]:
                 best = (cost, plan)
         return best[1]
