@@ -22,6 +22,9 @@ question type and option-marker positions with the token batch, and the plugin r
   with the lowest measured device time. Short sequences pad up into longer shared rows when that is cheaper.
 - **Numerics.** bf16 weights with an fp32 residual stream (LayerNorm, residual adds, GeGLU product). It passes the
   same three-way accuracy gate (against CPU FP32 and CPU bf16 autocast) as the in-process port.
+- **Short rows.** 128 and 256-token rows use a fused NKI attention kernel (`laya_neuron/kernels/attn_short.py`):
+  RoPE, per-query segment / band bounds via `range_select`, fp32 softmax and PV in SBUF/PSUM, reading q / k / v
+  straight from the QKV projection and writing the o_proj input layout.
 - **Long context.** At 1,024 tokens and above: NKI Library `attention_cte` with per-segment bounds for the global
   layers, and a fused banded-attention NKI kernel for the sliding-window layers.
 
@@ -81,6 +84,7 @@ the other replicas, load them from the cache.
 | `planner` | `"cost"` | `"cost"`: measured-cost row plan; `"bucket"`: each sequence in its smallest row length |
 | `softmax` | `"explicit"` | `"explicit_addbias"`: mask applied as an additive fp32 bias built once per forward (same numerics; -8 % at 192-token rows, +1-2 % at 128 / 256) |
 | `kmax` | `16` | Option slots per question in the small graph (questions with more options use the 128-slot graph) |
+| `short_attn` | `true` | Fused NKI attention kernel for 128 / 256-token rows (RoPE + segment / band masking + softmax + PV in one kernel, token-major in and out) |
 | `swa_kernel` | `true` | Fused sliding-window NKI kernel at row lengths >= 1,024 |
 | `warmup` | `true` | Compile and time every shape before serving |
 
