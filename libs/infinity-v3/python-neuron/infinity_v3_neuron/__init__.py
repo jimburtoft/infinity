@@ -43,7 +43,8 @@ import numpy as np
 
 PROTOCOL_VERSION = 1
 
-_DEFAULT_ROWS = {128: 64, 192: 40, 256: 32, 384: 24, 512: 16, 1024: 16, 2048: 8, 4096: 4, 8192: 2}
+_DEFAULT_ROWS = {128: 64, 192: 40, 256: 32, 384: 24, 512: 16, 1024: 16, 2048: 8, 4096: 4, 8192: 2,
+                 1152: 2, 2176: 1, 4224: 1, 8320: 1}
 # Static shape grid. For a bucket length L and packed rows R, the slot / question capacities are fixed functions of
 # (R, L) so every reachable forward is one of a handful of shapes that warmup compiles ahead of serving: a cold
 # neuronx-cc compile inside Infinity's 60 s inference deadline would fail the replica pool.
@@ -113,7 +114,11 @@ class NeuronLayaExecutor:
         while long_top < max_len:
             long_top *= 2
         # 192 stays: sequences a few tokens over 128 would otherwise pay for a whole 256-token row.
-        buckets = config.get("buckets") or [128, 192, 256] + [b for b in (1024, 2048, 4096, 8192) if b <= long_top]
+        # Long rows also get a "+128" length (1,152 / 2,176 / 4,224 / 8,320): a sequence a few tokens over a power of two
+        # (e.g. 1,027 tokens) otherwise takes a 2x row alone. Long-row cost is ~linear in tokens, so +128 costs ~+6-12 %.
+        plus = config.get("plus_rows", True)
+        buckets = config.get("buckets") or [128, 192, 256] + [x for b in (1024, 2048, 4096, 8192) if b <= long_top
+                                                               for x in ((b, b + 128) if plus and b < max_len else (b,))]
         self.buckets = sorted({int(b) for b in buckets})
         rows = {int(k): int(v) for k, v in (config.get("rows") or {}).items()}
         self.rows = {L: rows.get(L, _DEFAULT_ROWS.get(L, 2)) for L in self.buckets}
@@ -136,8 +141,11 @@ class NeuronLayaExecutor:
         # Short rows: a fine row-count grid (padding 33 rows to 64 doubles device work). Rows of 1,024+ tokens: powers
         # of two only -- each row is large, and every loaded NEFF reserves device memory for its spill/DMA rings, so
         # a fine grid at long lengths does not fit in HBM at LNC=1 (two cores per HBM bank).
+        # With long rows the per-core HBM budget at LNC=1 (two cores share a bank) is the limit on loaded NEFFs, so the
+        # short-row grid gets coarser steps (r_step 16) when the grid also holds 1,024+ rows.
+        r_short = r_step if not long_l else int(config.get("r_step_long", 32))
         self.r_buckets = {L: (sorted({r for r in (1, 2, 3, 4, 6, 8, 12) if r <= self.rows[L]} |
-                                     set(range(r_step, self.rows[L] + 1, r_step)) | {self.rows[L]}) if L < 1024 else
+                                     set(range(r_short, self.rows[L] + 1, r_short)) | {16, self.rows[L]} & set(range(1, self.rows[L] + 1))) if L < 1024 else
                               sorted({r for r in (1, 2, 4, 8, 16, 32) if r <= self.rows[L]} | {self.rows[L]}))
                           for L in self.buckets}
         self.cost = {}  # (L, R) -> measured device ms (warmup); falls back to a linear model
