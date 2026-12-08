@@ -124,6 +124,7 @@ class NeuronLayaExecutor:
         compile_fn = lambda f: torch.compile(f, backend="neuron", dynamic=False, fullgraph=True)  # noqa: E731
         swa = bool(config.get("swa_kernel", True)) and long_l
         self.forward = LayerwiseForward(fwd, compile_fn, window_min_len=1024, head_select=True,
+                                        softmax=config.get("softmax", "explicit"),
                                         **({"swa_kernel": True} if swa else {}))
         self.forward.resid_fp32 = True
         self.kmax_bucket = int(config.get("kmax", 16))
@@ -131,8 +132,12 @@ class NeuronLayaExecutor:
         # device work; device time is ~95% of a replica's busy time).
         r_step = int(config.get("r_step", 8))
         self.planner = config.get("planner", "cost")  # "cost": measured-cost row plan; "bucket": smallest bucket
-        self.r_buckets = {L: sorted({r for r in (1, 2, 3, 4, 6, 8, 12) if r <= self.rows[L]} |
-                                    set(range(r_step, self.rows[L] + 1, r_step)) | {self.rows[L]})
+        # Short rows: a fine row-count grid (padding 33 rows to 64 doubles device work). Rows of 1,024+ tokens: powers
+        # of two only -- each row is large, and every loaded NEFF reserves device memory for its spill/DMA rings, so
+        # a fine grid at long lengths does not fit in HBM at LNC=1 (two cores per HBM bank).
+        self.r_buckets = {L: (sorted({r for r in (1, 2, 3, 4, 6, 8, 12) if r <= self.rows[L]} |
+                                     set(range(r_step, self.rows[L] + 1, r_step)) | {self.rows[L]}) if L < 1024 else
+                              sorted({r for r in (1, 2, 4, 8, 16, 32) if r <= self.rows[L]} | {self.rows[L]}))
                           for L in self.buckets}
         self.cost = {}  # (L, R) -> measured device ms (warmup); falls back to a linear model
         self.closed = False
