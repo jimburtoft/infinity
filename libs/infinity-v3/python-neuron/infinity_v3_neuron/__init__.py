@@ -125,6 +125,7 @@ class NeuronLayaExecutor:
         swa = bool(config.get("swa_kernel", True)) and long_l
         self.forward = LayerwiseForward(fwd, compile_fn, window_min_len=1024, head_select=True,
                                         softmax=config.get("softmax", "explicit"),
+                                        short_kernel=bool(config.get("short_attn", True)),
                                         **({"swa_kernel": True} if swa else {}))
         self.forward.resid_fp32 = True
         self.kmax_bucket = int(config.get("kmax", 16))

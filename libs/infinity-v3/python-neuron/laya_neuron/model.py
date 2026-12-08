@@ -281,24 +281,32 @@ def encoder_layer_fn(h, keep, cos, sin, ln1, wqkv, wo, ln2, wi, wo2, H: int, D: 
     wdt = wqkv.dtype
     x = _ln(h, ln1.to(h.dtype), eps) if norm1 else h
     qkv = F.linear(x.to(wdt), wqkv).view(n, L, 3, H, D)
-    q, k, v = (qkv[:, :, i].transpose(1, 2) for i in range(3))
-    qf, kf = q.float(), k.float()
-    q = (qf * cos + rotate_half(qf) * sin).to(wdt)
-    k = (kf * cos + rotate_half(kf) * sin).to(wdt)
-    if bmin is not None and attn_impl == "nki_swa":
-        from .nki_swa import swa_band  # fused band kernel (sliding layers; bounds inside |i-j| <= 64)
-        o = swa_band(q, k, v, (bmin, bmax), D ** -0.5)
-    elif bmin is not None:
-        from .nki_attn import attention_bounds
-        o = attention_bounds(q, k, v, (bmin, bmax), D ** -0.5)
-    elif valid is not None:
-        if attn_impl.endswith("_tiles"):
-            o = window_attention_tiles(q, k, v, valid, radius, attn_impl, D ** -0.5)
-        else:
-            o = window_attention(q, k, v, valid, radius, attn_impl, D ** -0.5)
+    o_tok = None  # token-major [n, L, d] attention output (the o_proj input)
+    if bmin is not None and attn_impl == "nki_short":
+        # token-major in AND out with RoPE + the 0.125 q scale fused into the kernel: it reads q / k / v in place from
+        # the contiguous qkv tensor and the per-token tables cos[:, 0] / sin[:, 0] ([n,1,L,D] -> [n,L,D], all heads).
+        from .kernels.attn_short import attn_short_core_ttr  # fused RoPE + short-row attention core (L 128 / 256)
+        o_tok = attn_short_core_ttr(qkv, cos[:, 0], sin[:, 0], (bmin, bmax))
     else:
-        o = attention(q, k, v, keep, attn_impl, D ** -0.5)
-    h = h + F.linear(o.transpose(1, 2).reshape(n, L, d).to(wdt), wo).to(h.dtype)
+        q, k, v = (qkv[:, :, i].transpose(1, 2) for i in range(3))
+        qf, kf = q.float(), k.float()
+        q = (qf * cos + rotate_half(qf) * sin).to(wdt)
+        k = (kf * cos + rotate_half(kf) * sin).to(wdt)
+        if bmin is not None and attn_impl == "nki_swa":
+            from .nki_swa import swa_band  # fused band kernel (sliding layers; bounds inside |i-j| <= 64)
+            o = swa_band(q, k, v, (bmin, bmax), D ** -0.5)
+        elif bmin is not None:
+            from .nki_attn import attention_bounds
+            o = attention_bounds(q, k, v, (bmin, bmax), D ** -0.5)
+        elif valid is not None:
+            if attn_impl.endswith("_tiles"):
+                o = window_attention_tiles(q, k, v, valid, radius, attn_impl, D ** -0.5)
+            else:
+                o = window_attention(q, k, v, valid, radius, attn_impl, D ** -0.5)
+        else:
+            o = attention(q, k, v, keep, attn_impl, D ** -0.5)
+        o_tok = o.transpose(1, 2).reshape(n, L, d)
+    h = h + F.linear(o_tok.to(wdt), wo).to(h.dtype)
     y = F.linear(_ln(h, ln2.to(h.dtype), eps).to(wdt), wi)
     inp, gate = y.chunk(2, dim=-1)
     if h.dtype != wdt:
@@ -313,7 +321,7 @@ class LayerwiseForward(nn.Module):
     layer type and bucket instead of one whole-model graph)."""
 
     def __init__(self, inner: NeuronDecisionForward, compile_fn, window_min_len=10 ** 9, softmax="explicit",
-                 head_select=False, softmax_min_len=0, swa_kernel=False):
+                 head_select=False, softmax_min_len=0, swa_kernel=False, short_kernel=False):
         super().__init__()
         self.softmax_min_len = softmax_min_len  # use `softmax` only for L >= this, else plain "explicit"
         self.f = inner
@@ -324,6 +332,7 @@ class LayerwiseForward(nn.Module):
         self.head32 = None                    # optional fp32 copy of (final_norm, type_emb, head, scorer, act_head)
         self.resid_fp32 = False               # bf16 weights, fp32 residual stream / LayerNorm / GeGLU product
         self.swa_kernel = swa_kernel          # sliding layers with L >= window_min_len use the fused NKI band kernel
+        self.short_kernel = short_kernel      # L 128 / 256 packed rows: fused RoPE + short-row attention kernel
         enc = inner.m.encoder
         self.eps = enc.config.norm_eps
         d = enc.config.hidden_size
@@ -349,7 +358,7 @@ class LayerwiseForward(nn.Module):
         rope_dtype = h.dtype
         if self.resid_fp32:
             h = h.float()
-        if seg is not None and self.use_nki(L):
+        if seg is not None and (self.use_nki(L) or self.use_short(L)):
             # packed + NKI: attention masks come from per-query bounds; no [n,L,L] tensors
             kf = ks = attention_mask.bool()[:, None, None, :1]
             rope = f._rope_pos(pos_ids, rope_dtype)
@@ -372,7 +381,7 @@ class LayerwiseForward(nn.Module):
             ks = torch.where(ks, 0.0, NEG)
         out = (h, kf, ks, rope["full_attention"][0], rope["full_attention"][1],
                rope["sliding_attention"][0], rope["sliding_attention"][1])
-        if self.use_nki(L) or self.use_swa(L):
+        if self.use_nki(L) or self.use_swa(L) or (seg is not None and self.use_short(L)):
             from .nki_attn import bounds, bounds_packed
             b = bounds(attention_mask, f.radius, f.H) if seg is None else bounds_packed(seg, pos_ids, f.radius, f.H)
             out = out + b["full_attention"] + b["sliding_attention"]
@@ -384,9 +393,14 @@ class LayerwiseForward(nn.Module):
     def use_swa(self, L):
         return self.swa_kernel and L >= self.window_min_len
 
+    def use_short(self, L):
+        return self.short_kernel and L in (128, 256) and not self.use_nki(L) and not self.use_swa(L)
+
     def _layer_attn(self, nb, g, win, L):
         """(bmin, bmax, impl override) for one layer. Global layers use NKI bounds only when attn == nki; sliding
         layers use the fused band kernel when swa_kernel and L >= window_min_len, else tiles / NKI bounds."""
+        if nb and self.use_short(L):
+            return (nb[0], nb[1], "nki_short") if g else (nb[2], nb[3], "nki_short")
         if g:
             return (nb[0], nb[1], None) if (nb and self.use_nki(L)) else (None, None, None)
         if self.use_swa(L):
