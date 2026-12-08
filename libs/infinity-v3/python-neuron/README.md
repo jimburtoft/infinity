@@ -79,6 +79,7 @@ the other replicas, load them from the cache.
 | `rows` | 64 / 40 / 32 / 16 at 128 / 192 / 256 / 1,024 (8 / 4 / 2 at 2,048 / 4,096 / 8,192) | Maximum packed rows per forward, per row length |
 | `r_step` | `8` | Packed-row bucket step above 12 rows (1, 2, 3, 4, 6, 8, 12 below) |
 | `planner` | `"cost"` | `"cost"`: measured-cost row plan; `"bucket"`: each sequence in its smallest row length |
+| `softmax` | `"explicit"` | `"explicit_addbias"`: mask applied as an additive fp32 bias built once per forward (same numerics; -8 % at 192-token rows, +1-2 % at 128 / 256) |
 | `kmax` | `16` | Option slots per question in the small graph (questions with more options use the 128-slot graph) |
 | `swa_kernel` | `true` | Fused sliding-window NKI kernel at row lengths >= 1,024 |
 | `warmup` | `true` | Compile and time every shape before serving |

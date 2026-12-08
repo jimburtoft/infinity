@@ -43,6 +43,11 @@ def attention(q, k, v, keep, impl, scale):
         s = s.masked_fill(~keep, NEG)
         p = torch.softmax(s, dim=-1).to(v.dtype)
         return torch.matmul(p, v)
+    if impl == "explicit_addbias":
+        # same numerics as "explicit" (scale applied in fp32 after QK^T); keep is an additive fp32 bias (0 / NEG),
+        # built once per forward in _pre instead of a select over [n,H,L,L] in every layer
+        s = torch.matmul(q, k.transpose(-1, -2)).float() * scale + keep
+        return torch.matmul(torch.softmax(s, dim=-1).to(v.dtype), v)
     if impl == "explicit_bias":
         # scale folded into q; keep given as an additive bias (0 / NEG) in fp32; one fused softmax pass
         s = torch.matmul(q * scale, k.transpose(-1, -2)).float() + keep
@@ -362,7 +367,7 @@ class LayerwiseForward(nn.Module):
             band = (pos[:, None] - pos[None, :]).abs() <= f.radius
             rope = f._rope(L, input_ids.device, rope_dtype)
             kf, ks = key_keep, key_keep & band[None, None]
-        if self._sm(L) == "explicit_bias":
+        if self._sm(L) in ("explicit_bias", "explicit_addbias"):
             kf = torch.where(kf, 0.0, NEG)
             ks = torch.where(ks, 0.0, NEG)
         out = (h, kf, ks, rope["full_attention"][0], rope["full_attention"][1],
@@ -408,7 +413,7 @@ class LayerwiseForward(nn.Module):
         else:
             keep = attention_mask.bool()[:, None, None, :]
         sm = self._sm(L)
-        bias = torch.where(keep, 0.0, NEG) if sm == "explicit_bias" else keep
+        bias = torch.where(keep, 0.0, NEG) if sm in ("explicit_bias", "explicit_addbias") else keep
         layers = list(head_layers)
         for li, layer in enumerate(layers):
             sa = layer.self_attn
@@ -553,7 +558,7 @@ class LayerwiseForward(nn.Module):
                              self.ones if ln1 is None else ln1, wqkv, wo, ln2, wi, wo2,
                              f.H, f.D, self.eps, f.gelu_impl, ln1 is not None, b0, b1,
                              seg if (win and not g and ov is None) else None, f.radius,
-                             ov or ("explicit_tiles" if (win and not g) else "explicit"))
+                             ov or ("explicit_tiles" if (win and not g) else self._sm(L)))
         if nb and self.use_nki(L):
             from .nki_attn import bounds_packed
             hb = bounds_packed(seg, pos_ids, 0, f.head_H)["full_attention"]
