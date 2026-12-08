@@ -78,8 +78,10 @@ the other replicas, load them from the cache.
 |---|---|---|
 | `cores` | all visible | NeuronCores to use; one replica per core |
 | `lnc` | `1` | Logical NeuronCore size (`1`: 8 cores per trn2 device, `2`: 4) |
-| `buckets` | 128, 192, 256, 1024, then powers of two up to `max_input_length` | Packed row lengths. Rows of 1,024+ use bounds-based NKI attention (cost per token independent of how the row is split), so 257-1,024-token sequences share 1,024-token rows |
+| `buckets` | 128, 192, 256, 1024, 1152, then powers of two up to `max_input_length`, each with a +128 row (2176, 4224, ...) | Packed row lengths. Rows of 1,024+ use bounds-based NKI attention (cost per token independent of how the row is split), so 257-1,024-token sequences share 1,024-token rows |
 | `rows` | 64 / 40 / 32 / 16 at 128 / 192 / 256 / 1,024 (8 / 4 / 2 at 2,048 / 4,096 / 8,192) | Maximum packed rows per forward, per row length |
+| `plus_rows` | `true` | Add a +128-token row next to each long power of two, so a sequence a few tokens over (e.g. 1,027) does not take a 2x row alone |
+| `r_step_long` | `32` | Short-row count step when the grid also has 1,024+ rows (keeps the loaded NEFF set inside per-core HBM at LNC=1) |
 | `r_step` | `8` | Packed-row bucket step above 12 rows (1, 2, 3, 4, 6, 8, 12 below) |
 | `planner` | `"cost"` | `"cost"`: measured-cost row plan; `"bucket"`: each sequence in its smallest row length |
 | `softmax` | `"explicit"` | `"explicit_addbias"`: mask applied as an additive fp32 bias built once per forward (same numerics; -8 % at 192-token rows, +1-2 % at 128 / 256) |
