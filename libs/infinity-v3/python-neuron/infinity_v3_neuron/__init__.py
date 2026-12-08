@@ -43,7 +43,7 @@ import numpy as np
 
 PROTOCOL_VERSION = 1
 
-_DEFAULT_ROWS = {128: 64, 192: 40, 256: 32, 384: 24, 512: 16, 1024: 16, 2048: 8, 4096: 4, 8192: 2,
+_DEFAULT_ROWS = {128: 64, 192: 40, 256: 32, 384: 8, 512: 4, 1024: 16, 2048: 8, 4096: 4, 8192: 2,
                  1152: 2, 2176: 1, 4224: 1, 8320: 1}
 # Static shape grid. For a bucket length L and packed rows R, the slot / question capacities are fixed functions of
 # (R, L) so every reachable forward is one of a handful of shapes that warmup compiles ahead of serving: a cold
@@ -107,9 +107,8 @@ class NeuronLayaExecutor:
         max_len = int((serving_limits or {}).get("max_input_length") or 512)
         agent = laya.load(model_path, device="cpu", vegaml=False)
         self.pad_id = agent.tok.pad_token_id
-        # Row lengths: short dense rows (128, 192, 256), then 1,024 and up on the bounds kernels. A 1,024-token row
-        # costs the same per token however it is split into sequences, and less per token than a dense 512 row,
-        # so everything between 257 and 1,024 tokens pads up to 1,024 instead of compiling 384 / 512 grids.
+        # Row lengths: short rows (128 ... 512, fused short-row attention kernel; 192 dense), then 1,024 and up on the
+        # bounds kernels, whose cost per token does not depend on how a row is split into sequences.
         long_top = 1024
         while long_top < max_len:
             long_top *= 2
@@ -117,7 +116,12 @@ class NeuronLayaExecutor:
         # Long rows also get a "+128" length (1,152 / 2,176 / 4,224 / 8,320): a sequence a few tokens over a power of two
         # (e.g. 1,027 tokens) otherwise takes a 2x row alone. Long-row cost is ~linear in tokens, so +128 costs ~+6-12 %.
         plus = config.get("plus_rows", True)
-        buckets = config.get("buckets") or [128, 192, 256] + [x for b in (1024, 2048, 4096, 8192) if b <= long_top
+        # 384 / 512: the fused short-row attention kernel covers L <= 512, so these rows cost about as much per token as 256
+        # and keep 257-512-token sequences out of 1,024-token rows.
+        # (384 / 512 only when the grid stops at 1,024: with 2,048+ rows also loaded, the extra NEFFs no longer fit
+        # per-core HBM at LNC=1, and those deployments serve long inputs anyway.)
+        mid = [384, 512] if long_top <= 1024 else []
+        buckets = config.get("buckets") or [128, 192, 256] + mid + [x for b in (1024, 2048, 4096, 8192) if b <= long_top
                                                                for x in ((b, b + 128) if plus and b < max_len else (b,))]
         self.buckets = sorted({int(b) for b in buckets})
         rows = {int(k): int(v) for k, v in (config.get("rows") or {}).items()}
@@ -144,7 +148,11 @@ class NeuronLayaExecutor:
         # With long rows the per-core HBM budget at LNC=1 (two cores share a bank) is the limit on loaded NEFFs, so the
         # short-row grid gets coarser steps (r_step 16) when the grid also holds 1,024+ rows.
         r_short = r_step if not long_l else int(config.get("r_step_long", 32))
-        self.r_buckets = {L: (sorted({r for r in (1, 2, 3, 4, 6, 8, 12) if r <= self.rows[L]} |
+        # rows of 384 / 512 tokens: powers of two only when long rows share the HBM budget (see below)
+        sparse_mid = False
+        self.r_buckets = {L: (sorted({r for r in (1, 2, 4, 8) if r <= self.rows[L]} | {self.rows[L]})
+                              if (sparse_mid and L in (384, 512)) else
+                              sorted({r for r in (1, 2, 3, 4, 6, 8, 12) if r <= self.rows[L]} |
                                      set(range(r_short, self.rows[L] + 1, r_short)) | {16, self.rows[L]} & set(range(1, self.rows[L] + 1))) if L < 1024 else
                               sorted({r for r in (1, 2, 4, 8, 16, 32) if r <= self.rows[L]} | {self.rows[L]}))
                           for L in self.buckets}

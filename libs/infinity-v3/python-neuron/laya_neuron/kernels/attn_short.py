@@ -1,6 +1,6 @@
 # Patterns from the nkilib attention_cte kernel (range_select bounds masking, PE transposes of P) and from our fused
 # sliding-window kernel (laya_neuron/nki_swa.py).
-"""Packed short-row attention core (ModernBERT encoder, inference, d = 64, L in {128, 256}).
+"""Packed short-row attention core (ModernBERT encoder, inference, d = 64, L in {128, 256, 384, 512}).
 
     s[i, j] = (q[i] . k[j]) * scale          fp32 accumulate
     s[i, j] = -inf  unless  bmin[i] <= j < bmax[i]   (per-query bounds; block-diagonal packed segments, and for
@@ -32,8 +32,8 @@ Kernel layouts (one call, BH = flattened (row, head) count of the call, nt = L /
             [n*L, H*D] input of the o_proj F.linear, no transpose needed (H = 16 heads per row, bh = r*16 + h)
 Every query must have bmax > bmin, 0 <= bmin, bmax <= L (padding queries: [0, 1); finite garbage, never read).
 
-Per launch-grid program (BH/n_prog heads), per group of G heads (G = 8 at L = 128, 4 at L = 256; G*L = 1024,
-GT = G*nt = 8 (head, 128-token tile) pairs):
+Per launch-grid program (BH/n_prog heads), per group of G heads (G = 8 at L = 128, 4 at L = 256, 2 at L = 384 / 512;
+G*L <= 1024, GT = G*nt = 8 (head, 128-token tile) pairs, 6 at L = 384):
   DMA (all innermost-contiguous, no DMA transposes):
     qT, kT  [64, G*L]          host: 64 descriptors of G*L*2 = 2 KiB each (per tensor)
                                (bdl: 64*G descriptors of L*2 = 256 / 512 B)
@@ -49,7 +49,8 @@ GT = G*nt = 8 (head, 128-token tile) pairs):
            stride 1024 or 3072 elements. Then the same 2*GT PE transposes (free-dim slices [128, hl*64:(hl+1)*64] of
            the token tile) + 2 PSUM->SBUF copies as pe; V needs no transpose (keys on partitions = PV moving).
   per 128-query tile t:
-    G  x QK^T matmul        -> S PSUM [128, G, L] fp32 (2 banks)
+    G  x QK^T matmul        -> S PSUM [128, G, SW] fp32 (2 banks; SW = L at L <= 256, SW = 512 = one bank per head
+                               at L = 384 / 512, only [.., 0:L] used -- a head's slice never crosses a bank)
     G  x range_select       S (PSUM) -> masked fp32 SBUF, fused row max (Vector)
     1  x tensor_scalar      -max
     G  x activation exp     bias -max, bf16 P, fused fp32 row sum (Scalar)
@@ -106,7 +107,20 @@ Budgets per partition (G*L = 1024):
         ttr adds per group 4 fp32 RoPE temporaries (xc, xs for q and k) of nt*G*64*4 = 2 KiB each = 8 KiB, plus 2 bf16
         rotated tiles 1 KiB each (the raw q/k tiles are the tt token tiles), plus per row 5 fp32 tables of nt*256 B
         (<= 2.5 KiB). PSUM unchanged.
-Limits: d == 64, L % 128 == 0, L <= 256, BH divisible by the launch grid. Inference only.
+LONG ROWS (L = 384 / 512; added 2026-12-08, L = 128 / 256 code paths unchanged): G = 2 heads per group (G*L <= 1024,
+G | 16, even -> one row-tile pair, NP = 1), nt = 3 / 4 query tiles. One QK^T matmul per head per query tile moves L
+<= 512 keys (the nc_matmul moving-free limit) into ONE fp32 PSUM bank: S is laid out with a per-head stride of
+SW = 512 fp32 (2 KiB, a full bank) -- at L = 384 the row is [.., 0:384] of a padded bank (unpadded, head 1's slice
+would straddle bytes 1536-3071 across the 2048 bank boundary; rt's s_ev / s_od are padded the same way). Per head
+and query tile: nt P^T transposes (GT = 2 nt <= 8 blocks, P^T PSUM <= 1 bank) and nt accumulating PV matmuls. The
+softmax stays single-pass: one tile holds the whole L-wide key row of every query.
+  PSUM per query tile (L = 384 / 512): S 2 banks (rt: s_ev + s_od, 1 each), P^T 1.5 / 2 KiB (1 bank), O 0.5 KiB
+        (1 bank) = 4 banks; per group Q^T/K^T transposes [128, NB = nt, 128] bf16 0.75 / 1 KiB (1 bank each).
+  SBUF per group: q/k/v token tiles nt*128*2 = 0.75 / 1 KiB each, RoPE temporaries 4 x nt*512 = 6 / 8 KiB, rotated
+        q/k 2 x 0.75 / 1 KiB, qt2 / kt2 0.75 / 1 KiB each, out 0.75 / 1 KiB; per tile masked S 3 / 4 KiB, P 1.5 / 2 KiB,
+        P^T 1.5 / 2 KiB; per row tables 5 x nt*256 = 3.75 / 5 KiB; bounds chunk 4 KiB (GT = 6 / 8 -> CG = 85 / 64) --
+        ~30 KiB per step at L = 512 of ~192 KiB. DMA runs per (partition, tile) shrink to G*64*2 = 256 B (q/k/v/out).
+Limits: d == 64, L % 128 == 0, L <= 512, BH divisible by the launch grid. Inference only.
 """
 import os
 
@@ -125,7 +139,7 @@ except ImportError:  # CPU-only torch env: only the reference path is usable
 
 D = 64
 P = 128
-LMAX = 256
+LMAX = 512
 S_COLS = 1024          # fp32 score columns per head group: 2 PSUM banks (2 KiB each)
 PSUM_BANK = 2048       # bytes per partition per PSUM bank
 GMAX = 8
@@ -137,8 +151,9 @@ H_ROW = 16             # heads per packed row (ModernBERT-base); token-major out
 
 
 def _group(n_heads, L, row_aligned=False):
-    """Heads per group: largest divisor of n_heads with G*L <= 1024 (S fits 2 banks, each head's L-wide slice stays
-    inside one bank because L*4 divides 2048) and G*64*4 <= 2048 (PV output in one bank; a matmul cannot write across
+    """Heads per group: largest divisor of n_heads with G*L <= 1024 (S fits 2 banks; at L <= 256 each head's L-wide
+    slice stays inside one bank because L*4 divides 2048, at L = 384 / 512 G = 2 and S uses a per-head bank stride,
+    see _s_width) and G*64*4 <= 2048 (PV output in one bank; a matmul cannot write across
     banks). Then GT = G*L/128 <= 8, so P^T [128, GT, 128] bf16 is <= 1 bank.
     row_aligned (token-major output): G must also divide H_ROW so a group never straddles two rows."""
     best = 1
@@ -148,6 +163,12 @@ def _group(n_heads, L, row_aligned=False):
         if n_heads % g == 0 and g * L <= S_COLS and g * D * 4 <= PSUM_BANK:
             best = g
     return best
+
+
+def _s_width(L):
+    """Per-head column stride of the fp32 S PSUM tiles: L at L <= 256 (unchanged layout), else 512 = one 2 KiB bank
+    per head (L = 384 is padded so no head's slice crosses a bank boundary)."""
+    return L if L <= 256 else PSUM_BANK // 4
 
 
 ROPE_HALF = D // 2
@@ -221,7 +242,7 @@ def _body(qa, ka, v, bnd, qk, tm=False, rowtile=False, rope=False):
         assert not rope, "rope needs qk == tt"
         BH, L, d = v.shape
     assert d == D, "attn_short_core_kernel: head dim must be 64"
-    assert L % P == 0 and L <= LMAX, "attn_short_core_kernel: needs L % 128 == 0 and L <= 256"
+    assert L % P == 0 and L <= LMAX, "attn_short_core_kernel: needs L % 128 == 0 and L <= 512"
     if tm:
         assert BH % H_ROW == 0, "attn_short_core_tm_kernel: BH must be a multiple of 16 (whole rows)"
         out = nl.ndarray((BH // H_ROW * L, HD), dtype=v.dtype, buffer=nl.shared_hbm)
@@ -259,6 +280,8 @@ def _body(qa, ka, v, bnd, qk, tm=False, rowtile=False, rope=False):
     rt = bool(rowtile) and qk == "tt" and G % 2 == 0
     NP = G // 2       # head pairs per group
     NB = NP * nt      # (pair, 128-token block) column blocks of qt2 / kt2
+    SW = _s_width(L)  # per-head column stride of the S PSUM tiles (== L at L <= 256)
+    assert SW == L or (L <= SW and SW * 4 == PSUM_BANK), "S: each head's row must stay inside one PSUM bank"
 
     bt = None
     gi0 = 0
@@ -389,27 +412,29 @@ def _body(qa, ka, v, bnd, qk, tm=False, rowtile=False, rope=False):
                 # partitions 0-127 of its OWN allocation (s_ev = even heads, s_od = odd heads; NP*L*4 = 2 KiB =
                 # one bank each, two separate allocations -> two banks), never partitions 64-127 of a shared tile
                 # (NCC_IGCA078). Same pattern as nkilib attention_tkg qk_psum_even / qk_psum_odd.
-                s_ev = nl.ndarray((P, NP, L), dtype=nl.float32, buffer=nl.psum)
-                s_od = nl.ndarray((P, NP, L), dtype=nl.float32, buffer=nl.psum)
+                # (L = 384: [P, 1, 512] padded to a full bank, columns 0:384 used)
+                s_ev = nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum)
+                s_od = nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum)
                 for pp in range(NP):
                     c0 = pp * L
-                    nisa.nc_matmul(dst=s_ev[:, pp, :], stationary=qt2[0:d, c0 + q0:c0 + q0 + P],
+                    nisa.nc_matmul(dst=s_ev[:, pp, 0:L], stationary=qt2[0:d, c0 + q0:c0 + q0 + P],
                                    moving=kt2[0:d, c0:c0 + L], tile_position=(0, 0), tile_size=(d, P))
-                    nisa.nc_matmul(dst=s_od[:, pp, :], stationary=qt2[d:P, c0 + q0:c0 + q0 + P],
+                    nisa.nc_matmul(dst=s_od[:, pp, 0:L], stationary=qt2[d:P, c0 + q0:c0 + q0 + P],
                                    moving=kt2[d:P, c0:c0 + L], tile_position=(d, 0), tile_size=(d, P))
 
                 def s_of(hl):
-                    return (s_ev if hl % 2 == 0 else s_od)[:, hl // 2, :]
+                    return (s_ev if hl % 2 == 0 else s_od)[:, hl // 2, 0:L]
             else:
-                # S = Q K^T for the G heads of this query tile: PSUM [128, G, L] fp32 (2 banks)
-                s_ps = nl.ndarray((P, G, L), dtype=nl.float32, buffer=nl.psum)
+                # S = Q K^T for the G heads of this query tile: PSUM [128, G, SW] fp32 (2 banks; SW = L at L <= 256,
+                # 512 = one bank per head at L = 384 / 512, columns 0:L used)
+                s_ps = nl.ndarray((P, G, SW), dtype=nl.float32, buffer=nl.psum)
                 for hl in range(G):
                     c0 = hl * L
-                    nisa.nc_matmul(dst=s_ps[:, hl, :], stationary=qt[:, c0 + q0:c0 + q0 + P],
+                    nisa.nc_matmul(dst=s_ps[:, hl, 0:L], stationary=qt[:, c0 + q0:c0 + q0 + P],
                                    moving=kt[:, c0:c0 + L])
 
                 def s_of(hl):
-                    return s_ps[:, hl, :]
+                    return s_ps[:, hl, 0:L]
 
             # mask with per-query bounds (PSUM read fused) + row max
             sc = nl.ndarray((P, G, L), dtype=nl.float32, buffer=nl.sbuf)
@@ -717,7 +742,7 @@ def attn_short_core(q, k, v, b, scale, qk_mode=None):
     composes under torch.compile. Chunks n*H so one call holds <= MAX_TILES query tiles."""
     import torch
     n, H, L, Dh = q.shape
-    assert Dh == D and L % P == 0 and L <= LMAX, "attn_short_core: needs D == 64, L % 128 == 0, L <= 256"
+    assert Dh == D and L % P == 0 and L <= LMAX, "attn_short_core: needs D == 64, L % 128 == 0, L <= 512"
     BH = n * H
     qf, kf, vf = (q * scale).reshape(BH, L, Dh), k.reshape(BH, L, Dh), v.reshape(BH, L, Dh)
     bmin, bmax = b
@@ -753,7 +778,7 @@ def attn_short_core_tm(q, k, v, b, scale, qk_mode=None):
     view of the QKV projection on the input side (measured cheap so far: transpose ~0.19 ms in the R=8 layer)."""
     import torch
     n, H, L, Dh = q.shape
-    assert Dh == D and L % P == 0 and L <= LMAX, "attn_short_core_tm: needs D == 64, L % 128 == 0, L <= 256"
+    assert Dh == D and L % P == 0 and L <= LMAX, "attn_short_core_tm: needs D == 64, L % 128 == 0, L <= 512"
     assert H == H_ROW, "attn_short_core_tm: token-major output layout assumes 16 heads"
     BH = n * H
     qf, kf, vf = (q * scale).reshape(BH, L, Dh), k.reshape(BH, L, Dh), v.reshape(BH, L, Dh)
@@ -786,12 +811,12 @@ def attn_short_core_tt(q_t, k_t, v_src, b, rowtile=None):
               (made contiguous here if it is a strided view).
     b = (bmin, bmax) [n*H, L, 1] fp32 (nki_attn.bounds_packed output, bh = r*H + h).
     rowtile: None -> LAYA_ASC_ROWTILE (default 1); True/False forces the row-tiled / per-head QK^T kernel.
-    Returns o [n, L, H*D] bf16 (the o_proj F.linear input). Needs H == 16, D == 64, L in {128, 256}."""
+    Returns o [n, L, H*D] bf16 (the o_proj F.linear input). Needs H == 16, D == 64, L in {128, 256, 384, 512}."""
     import torch
     n, L = q_t.shape[0], q_t.shape[1]
     HD = H_ROW * D
     assert q_t.numel() == n * L * HD and k_t.numel() == n * L * HD, "attn_short_core_tt: q/k must be [n, L, 16*64]"
-    assert L % P == 0 and L <= LMAX, "attn_short_core_tt: needs L % 128 == 0 and L <= 256"
+    assert L % P == 0 and L <= LMAX, "attn_short_core_tt: needs L % 128 == 0 and L <= 512"
     qf, kf = q_t.reshape(n, L, HD), k_t.reshape(n, L, HD)
     if v_src.numel() == n * L * 3 * HD:
         vf = v_src.reshape(n, L, 3 * HD)           # full qkv: v read in-kernel at column offset 2048
@@ -852,12 +877,13 @@ def attn_short_core_ttr(qkv, cos_tok, sin_tok, b, rowtile=None):
                       identical for every head. bf16-valued fp32 (HF rope dtype) is fine; values are used as given.
     b = (bmin, bmax) [n*H, L, 1] fp32 (nki_attn.bounds_packed output, bh = r*H + h).
     rowtile: None -> LAYA_ASC_ROWTILE (default 1); True/False forces the row-tiled / per-head QK^T kernel.
-    Returns o [n, L, H*D] bf16 token-major (the o_proj F.linear input). Needs H == 16, D == 64, L in {128, 256}."""
+    Returns o [n, L, H*D] bf16 token-major (the o_proj F.linear input). Needs H == 16, D == 64,
+    L in {128, 256, 384, 512}."""
     import torch
     n, L = qkv.shape[0], qkv.shape[1]
     HD = H_ROW * D
     assert qkv.numel() == n * L * 3 * HD, "attn_short_core_ttr: qkv must be [n, L, 3*16*64]"
-    assert L % P == 0 and L <= LMAX, "attn_short_core_ttr: needs L % 128 == 0 and L <= 256"
+    assert L % P == 0 and L <= LMAX, "attn_short_core_ttr: needs L % 128 == 0 and L <= 512"
     assert tuple(cos_tok.shape) == (n, L, D) and tuple(sin_tok.shape) == (n, L, D), \
         "attn_short_core_ttr: cos/sin must be [n, L, 64]"
     xf = qkv.reshape(n, L, 3 * HD) if qkv.is_contiguous() else qkv.contiguous().reshape(n, L, 3 * HD)

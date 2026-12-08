@@ -394,7 +394,7 @@ class LayerwiseForward(nn.Module):
         return self.swa_kernel and L >= self.window_min_len
 
     def use_short(self, L):
-        return self.short_kernel and L in (128, 256) and not self.use_nki(L) and not self.use_swa(L)
+        return self.short_kernel and L in (128, 256, 384, 512) and not self.use_nki(L) and not self.use_swa(L)
 
     def _layer_attn(self, nb, g, win, L):
         """(bmin, bmax, impl override) for one layer. Global layers use NKI bounds only when attn == nki; sliding
