@@ -254,13 +254,20 @@ impl PythonBackend {
     }
 }
 
+/// Laya decisions as padded rows; block decisions flat, with their images.
 pub(crate) fn pad_decision_batch(
     batch: &Batch,
     inputs: &[DecisionInput],
 ) -> Result<PaddedInputs, BackendError> {
-    let padded = pad_batch(batch)?;
-    let arrays = decision_arrays(inputs, padded.batch_size)?;
-    Ok(padded.with_decisions(arrays))
+    let arrays = decision_arrays(inputs, batch.len())?;
+    if arrays.is_block() {
+        let images = batch::ImageTables::from_batch(&batch.multimodal)?;
+        return Ok(batch::PackedInputs::decision(batch)?
+            .flat()?
+            .with_decisions(arrays)
+            .with_images(images));
+    }
+    Ok(pad_batch(batch)?.with_decisions(arrays))
 }
 
 impl Backend for PythonBackend {
@@ -557,6 +564,76 @@ def create_executor(**kwargs):
             }
             backend.shutdown();
         }
+    }
+
+    #[test]
+    fn decide_route_passes_flat_block_decisions_with_prefixes() {
+        install_module(
+            "_infinity_block_test",
+            r#"
+PROTOCOL_VERSION = 1
+import numpy as np
+
+class Executor:
+    def submit(self, route, response, payload):
+        assert route == "decide" and payload["layout"] == "flat", payload["layout"]
+        n = int(payload["batch_size"])
+        cu = payload["cumulative_seq_lengths"]
+        ids = payload["input_ids"]
+        assert len(payload["attention_mask"]) == 0 and len(ids) == int(cu[-1])
+        offsets, markers, prefix = payload["marker_offsets"], payload["markers"], payload["prefix_lengths"]
+        width = max(int(offsets[i + 1] - offsets[i]) for i in range(n)) + 1
+        out = np.zeros((n, width), dtype=np.float32)
+        for i in range(n):
+            row = ids[cu[i]:cu[i + 1]]
+            for j, m in enumerate(markers[offsets[i]:offsets[i + 1]]):
+                out[i, j] = 100.0 * float(prefix[i]) + float(row[-1]) + float(m)
+            out[i, width - 1] = 1.0
+        response.set_result(out)
+    def healthy(self):
+        return True
+    def close(self):
+        pass
+
+def create_executor(**kwargs):
+    return Executor()
+"#,
+        );
+        let backend = PythonBackend::new_with_dispatch(
+            Path::new("."),
+            "bfloat16",
+            ModelType::Decision,
+            0,
+            PythonBackendConfig {
+                config: Some(r#"{"backend":"_infinity_block_test:create_executor"}"#.into()),
+            },
+            serving_limits(),
+            Some(ProcessGroupPosition::SINGLE),
+        )
+        .unwrap();
+        let block = |k: u32, prefix: usize| DecisionInput::BlockOptionTokens {
+            token_ids: (0..k).collect(),
+            prefix_length: prefix,
+            group: None,
+        };
+        let out = backend
+            .decide(batch(), vec![block(2, 1), block(3, 2)])
+            .unwrap();
+        // batch(): sequences [10, 11] and [20, 21, 22]
+        assert_eq!(out[0].logits, vec![111.0, 112.0]);
+        assert_eq!(out[1].logits, vec![222.0, 223.0, 224.0]);
+        let mixed = backend.decide(
+            batch(),
+            vec![
+                block(2, 1),
+                DecisionInput::Laya {
+                    question_type: 0,
+                    markers: vec![1],
+                },
+            ],
+        );
+        assert!(matches!(mixed, Err(BackendError::Inference(_))));
+        backend.shutdown();
     }
 
     #[test]

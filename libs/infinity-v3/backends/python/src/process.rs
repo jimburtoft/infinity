@@ -25,6 +25,17 @@ const CHILD_ENV: &str = "INFINITY_INTERNAL_PYTHON_CHILD_V2";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Startup and inference RPC deadlines; accelerator plugins that compile at warmup may need a
+/// longer startup (INFINITY_PYTHON_STARTUP_TIMEOUT_SECONDS) or longer passes
+/// (INFINITY_PYTHON_INFERENCE_TIMEOUT_SECONDS).
+fn timeout(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map_or(default, Duration::from_secs)
+}
 type Service = ipc_threadsafe::Service;
 type RpcClient = Client<Service, [u8], (), [u8], ()>;
 type RpcServer = Server<Service, [u8], (), [u8], ()>;
@@ -353,9 +364,12 @@ impl Link {
             Request::Discover { .. } | Request::Initialize { .. } | Request::Probe(_)
         );
         let timeout = if startup {
-            STARTUP_TIMEOUT
+            timeout("INFINITY_PYTHON_STARTUP_TIMEOUT_SECONDS", STARTUP_TIMEOUT)
         } else {
-            INFERENCE_TIMEOUT
+            timeout(
+                "INFINITY_PYTHON_INFERENCE_TIMEOUT_SECONDS",
+                INFERENCE_TIMEOUT,
+            )
         };
         let deadline = Instant::now() + timeout;
         self.process.stop.check()?;
@@ -502,22 +516,54 @@ impl Backend for RemoteBackend {
         batch.pooled_indices.clear();
         batch.raw_indices.clear();
         let arrays = crate::batch::decision_arrays(&inputs, batch.len())?;
+        let images = if arrays.is_block() {
+            crate::batch::ImageTables::from_batch(&batch.multimodal)?
+        } else {
+            crate::batch::ImageTables::default()
+        };
         let narrow = |values: &[i64]| -> Result<Vec<u32>, BackendError> {
             values
                 .iter()
                 .map(|&v| u32::try_from(v).map_err(transport_error))
                 .collect()
         };
-        let (types, offsets, markers) = (
-            narrow(&arrays.question_types)?,
-            narrow(&arrays.marker_offsets)?,
-            narrow(&arrays.markers)?,
+        let columns = [
+            &arrays.question_types,
+            &arrays.marker_offsets,
+            &arrays.markers,
+            &arrays.prefix_lengths,
+            &images.refs,
+            &images.grids,
+            &images.pixel_offsets,
+        ]
+        .map(|v| narrow(v));
+        let [types, offsets, markers, prefix, refs, grids, pixel_offsets] = columns;
+        let (types, offsets, markers, prefix, refs, grids, pixel_offsets) = (
+            types?,
+            offsets?,
+            markers?,
+            prefix?,
+            refs?,
+            grids?,
+            pixel_offsets?,
         );
+        let packed = if arrays.is_block() {
+            crate::batch::PackedInputs::decision(&batch)?
+        } else {
+            (&batch).try_into()?
+        };
         match self.0.request(Request::Decide(
-            (&batch).try_into()?,
-            &types,
-            &offsets,
-            &markers,
+            packed,
+            wire::DecideArrays {
+                types: &types,
+                offsets: &offsets,
+                markers: &markers,
+                prefix_lengths: &prefix,
+                image_refs: &refs,
+                image_grids: &grids,
+                image_pixel_offsets: &pixel_offsets,
+                image_pixels: &images.pixels,
+            },
         ))? {
             Response::Decisions(values) => Ok(values),
             _ => Err(transport_error("unexpected decision response")),
@@ -665,15 +711,29 @@ fn serve_replica(
                 }
                 Ok(Response::Ready)
             }
-            Request::Decide(batch, types, offsets, markers) => {
+            Request::Decide(batch, d) => {
                 let widen = |values: &[u32]| values.iter().map(|&v| i64::from(v)).collect();
                 let arrays = crate::batch::DecisionArrays {
-                    question_types: widen(types),
-                    marker_offsets: widen(offsets),
-                    markers: widen(markers),
+                    question_types: widen(d.types),
+                    marker_offsets: widen(d.offsets),
+                    markers: widen(d.markers),
+                    prefix_lengths: widen(d.prefix_lengths),
+                };
+                let inputs = if arrays.is_block() {
+                    batch
+                        .flat()?
+                        .with_decisions(arrays)
+                        .with_images(crate::batch::ImageTables {
+                            refs: widen(d.image_refs),
+                            grids: widen(d.image_grids),
+                            pixel_offsets: widen(d.image_pixel_offsets),
+                            pixels: d.image_pixels.to_vec(),
+                        })
+                } else {
+                    batch.pad()?.with_decisions(arrays)
                 };
                 backend
-                    .submit_padded_decide(batch.pad()?.with_decisions(arrays))?
+                    .submit_padded_decide(inputs)?
                     .complete()
                     .map(Response::Decisions)
             }

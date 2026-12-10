@@ -1,7 +1,7 @@
 use crate::envelope::OutputSnapshot;
 use infinity_v3_backend_core::{
     result_memory, BackendError, Batch, DecisionInput, DecisionOutput, Embedding, Embeddings,
-    Predictions, SharedF32,
+    MultimodalEncoding, Predictions, SharedF32,
 };
 use numpy::PyArray1;
 use pyo3::prelude::*;
@@ -26,6 +26,67 @@ pub(crate) struct PaddedInputs {
     pub question_types: Vec<i64>,
     pub marker_offsets: Vec<i64>,
     pub markers: Vec<i64>,
+    /// Block decisions only (`layout == "flat"`): `input_ids` holds the packed ids and
+    /// `cumulative_seq_lengths` their offsets; the padded arrays are empty. `prefix_lengths`
+    /// gives each sequence's shared state length, and `markers` its readout rows `0..k`.
+    pub flat: bool,
+    pub cumulative_seq_lengths: Vec<i64>,
+    pub prefix_lengths: Vec<i64>,
+    pub images: ImageTables,
+}
+
+/// Images of a block-decision batch, each distinct patch set once. `refs` holds
+/// `(sequence, first placeholder, image)` triples; image `i` has grid `grids[2i..2i+2]`
+/// (patch rows, columns) and patches `pixels[pixel_offsets[i]..pixel_offsets[i + 1]]`
+/// (HWC 16 x 16 x 3 per patch, float32 in [0, 1]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImageTables {
+    pub refs: Vec<i64>,
+    pub grids: Vec<i64>,
+    pub pixel_offsets: Vec<i64>,
+    pub pixels: Vec<f32>,
+}
+
+impl ImageTables {
+    pub(crate) fn from_batch(
+        multimodal: &[Option<Arc<MultimodalEncoding>>],
+    ) -> Result<Self, BackendError> {
+        let mut tables = Self::default();
+        let mut seen: Vec<usize> = Vec::new();
+        for (sequence, media) in multimodal.iter().enumerate() {
+            let Some(media) = media else { continue };
+            if !media.audios.is_empty() {
+                return Err(BackendError::Inference(
+                    "Python backend decisions do not take audio".into(),
+                ));
+            }
+            for (start, patches) in &media.images {
+                let key = Arc::as_ptr(patches) as usize;
+                let index = match seen.iter().position(|&k| k == key) {
+                    Some(index) => index,
+                    None => {
+                        if tables.pixel_offsets.is_empty() {
+                            tables.pixel_offsets.push(0);
+                        }
+                        let [t, h, w] = patches.grid_thw;
+                        tables.grids.extend([(t * h) as i64, w as i64]);
+                        tables
+                            .pixels
+                            .try_reserve(patches.pixels.len())
+                            .map_err(|e| BackendError::Overloaded(e.to_string()))?;
+                        tables.pixels.extend_from_slice(&patches.pixels);
+                        tables.pixel_offsets.push(tables.pixels.len() as i64);
+                        seen.push(key);
+                        seen.len() - 1
+                    }
+                };
+                tables
+                    .refs
+                    .extend([sequence as i64, *start as i64, index as i64]);
+            }
+        }
+        Ok(tables)
+    }
 }
 
 /// Keeps the Rust input buffers alive while queued numpy views reference them.
@@ -49,6 +110,7 @@ impl PaddedInputs {
         let payload = PyDict::new(py);
         payload.set_item("batch_size", self.batch_size)?;
         payload.set_item("seq_len", self.seq_len)?;
+        payload.set_item("layout", if self.flat { "flat" } else { "padded" })?;
         for (name, values) in [
             ("input_ids", &self.input_ids),
             ("attention_mask", &self.attention_mask),
@@ -60,6 +122,11 @@ impl PaddedInputs {
             ("question_types", &self.question_types),
             ("marker_offsets", &self.marker_offsets),
             ("markers", &self.markers),
+            ("cumulative_seq_lengths", &self.cumulative_seq_lengths),
+            ("prefix_lengths", &self.prefix_lengths),
+            ("image_refs", &self.images.refs),
+            ("image_grids", &self.images.grids),
+            ("image_pixel_offsets", &self.images.pixel_offsets),
         ] {
             // SAFETY: the NumPy base owns the immutable Rust buffers.
             let view = unsafe {
@@ -70,6 +137,14 @@ impl PaddedInputs {
             };
             payload.set_item(name, view)?;
         }
+        // SAFETY: as above.
+        let pixels = unsafe {
+            PyArray1::borrow_from_array(
+                &numpy::ndarray::ArrayView1::from(self.images.pixels.as_slice()),
+                owner.clone(),
+            )
+        };
+        payload.set_item("image_pixels", pixels)?;
         Ok(payload)
     }
 
@@ -135,11 +210,68 @@ impl<'a> TryFrom<&'a Batch> for PackedInputs<'a> {
     }
 }
 
+impl<'a> PackedInputs<'a> {
+    /// A decision batch's text arrays; its images travel separately (`ImageTables`).
+    pub(crate) fn decision(batch: &'a Batch) -> Result<Self, BackendError> {
+        if batch.compact_input_ids.is_some()
+            || batch.compact_position_ids.is_some()
+            || batch.fold_gather.is_some()
+            || batch.scatter_unfold.is_some()
+        {
+            return Err(BackendError::Inference(
+                "Python backend does not support folded/compact token layouts".into(),
+            ));
+        }
+        Ok(Self {
+            input_ids: &batch.input_ids,
+            token_type_ids: &batch.token_type_ids,
+            position_ids: &batch.position_ids,
+            cumulative_seq_lengths: &batch.cumulative_seq_lengths,
+            pooled_indices: &batch.pooled_indices,
+            raw_indices: &batch.raw_indices,
+        })
+    }
+}
+
 pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
     PackedInputs::try_from(batch)?.pad()
 }
 
 impl PackedInputs<'_> {
+    /// The packed ids without padding: one row per sequence by `cumulative_seq_lengths`.
+    pub(crate) fn flat(self) -> Result<PaddedInputs, BackendError> {
+        let invalid = |message: &str| BackendError::Inference(message.into());
+        let offsets = self.cumulative_seq_lengths;
+        if offsets.len() < 2
+            || offsets.first() != Some(&0)
+            || offsets.last().map(|&v| v as usize) != Some(self.input_ids.len())
+            || offsets.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(invalid(
+                "Python backend batch cumulative lengths are invalid",
+            ));
+        }
+        let lengths: Vec<i64> = offsets.windows(2).map(|w| i64::from(w[1] - w[0])).collect();
+        Ok(PaddedInputs {
+            batch_size: offsets.len() - 1,
+            seq_len: lengths.iter().copied().max().unwrap_or_default() as usize,
+            input_ids: self.input_ids.iter().copied().map(i64::from).collect(),
+            attention_mask: Vec::new(),
+            token_type_ids: Vec::new(),
+            position_ids: Vec::new(),
+            lengths,
+            pooled_indices: Vec::new(),
+            raw_indices: Vec::new(),
+            question_types: Vec::new(),
+            marker_offsets: Vec::new(),
+            markers: Vec::new(),
+            flat: true,
+            cumulative_seq_lengths: offsets.iter().copied().map(i64::from).collect(),
+            prefix_lengths: Vec::new(),
+            images: ImageTables::default(),
+        })
+    }
+
     pub(crate) fn pad(self) -> Result<PaddedInputs, BackendError> {
         let Self {
             input_ids,
@@ -221,6 +353,10 @@ impl PackedInputs<'_> {
             question_types: Vec::new(),
             marker_offsets: Vec::new(),
             markers: Vec::new(),
+            flat: false,
+            cumulative_seq_lengths: Vec::new(),
+            prefix_lengths: Vec::new(),
+            images: ImageTables::default(),
         })
     }
 }
@@ -231,6 +367,14 @@ pub(crate) struct DecisionArrays {
     pub question_types: Vec<i64>,
     pub marker_offsets: Vec<i64>,
     pub markers: Vec<i64>,
+    /// Non-empty exactly for block decisions (one entry per sequence).
+    pub prefix_lengths: Vec<i64>,
+}
+
+impl DecisionArrays {
+    pub(crate) fn is_block(&self) -> bool {
+        !self.prefix_lengths.is_empty()
+    }
 }
 
 pub(crate) fn decision_arrays(
@@ -246,9 +390,28 @@ pub(crate) fn decision_arrays(
     let mut question_types = Vec::with_capacity(batch_size);
     let mut marker_offsets = Vec::with_capacity(batch_size + 1);
     let mut markers = Vec::new();
+    let mut prefix_lengths = Vec::new();
     marker_offsets.push(0);
+    let block = inputs
+        .iter()
+        .any(|input| matches!(input, DecisionInput::BlockOptionTokens { .. }));
     for input in inputs {
         match input {
+            DecisionInput::BlockOptionTokens {
+                token_ids,
+                prefix_length,
+                ..
+            } => {
+                question_types.push(0);
+                prefix_lengths
+                    .push(i64::try_from(*prefix_length).map_err(|_| invalid("prefix overflow"))?);
+                markers.extend(token_ids.iter().map(|&t| i64::from(t)));
+            }
+            DecisionInput::Laya { .. } if block => {
+                return Err(invalid(
+                    "Python backend cannot mix Laya and block decisions in one batch",
+                ))
+            }
             DecisionInput::Laya {
                 question_type,
                 markers: sequence_markers,
@@ -260,8 +423,17 @@ pub(crate) fn decision_arrays(
                     markers.push(i64::try_from(marker).map_err(|_| invalid("marker overflow"))?);
                 }
             }
-            DecisionInput::Warmup => question_types.push(0),
-            _ => return Err(invalid("Python backend supports only Laya typed decisions")),
+            DecisionInput::Warmup => {
+                question_types.push(0);
+                if block {
+                    prefix_lengths.push(0);
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "Python backend supports Laya and block option-token decisions",
+                ))
+            }
         }
         marker_offsets.push(i64::try_from(markers.len()).map_err(|_| invalid("marker overflow"))?);
     }
@@ -269,6 +441,7 @@ pub(crate) fn decision_arrays(
         question_types,
         marker_offsets,
         markers,
+        prefix_lengths,
     })
 }
 
@@ -277,6 +450,12 @@ impl PaddedInputs {
         self.question_types = decisions.question_types;
         self.marker_offsets = decisions.marker_offsets;
         self.markers = decisions.markers;
+        self.prefix_lengths = decisions.prefix_lengths;
+        self
+    }
+
+    pub(crate) fn with_images(mut self, images: ImageTables) -> Self {
+        self.images = images;
         self
     }
 }

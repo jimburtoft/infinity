@@ -42,9 +42,22 @@ pub(super) enum Request<'a> {
     Embed(PackedInputs<'a>),
     #[serde(skip)]
     Predict(PackedInputs<'a>),
-    /// Laya decisions: packed batch plus question types, marker offsets and markers.
+    /// Decisions: packed batch plus question types, marker offsets and markers, then (empty
+    /// for Laya) block prefix lengths and the image tables.
     #[serde(skip)]
-    Decide(PackedInputs<'a>, &'a [u32], &'a [u32], &'a [u32]),
+    Decide(PackedInputs<'a>, DecideArrays<'a>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DecideArrays<'a> {
+    pub types: &'a [u32],
+    pub offsets: &'a [u32],
+    pub markers: &'a [u32],
+    pub prefix_lengths: &'a [u32],
+    pub image_refs: &'a [u32],
+    pub image_grids: &'a [u32],
+    pub image_pixel_offsets: &'a [u32],
+    pub image_pixels: &'a [f32],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -242,9 +255,7 @@ impl<'a> Request<'a> {
             Self::Probe(batch) => (PROBE, batch, None),
             Self::Embed(batch) => (EMBED, batch, None),
             Self::Predict(batch) => (PREDICT, batch, None),
-            Self::Decide(batch, types, offsets, markers) => {
-                (DECIDE, batch, Some((*types, *offsets, *markers)))
-            }
+            Self::Decide(batch, arrays) => (DECIDE, batch, Some(*arrays)),
             _ => return Frame::control(CONTROL, MAX_REQUEST_BYTES, self),
         };
         let mut frame = Frame::new(tag, MAX_REQUEST_BYTES);
@@ -258,10 +269,19 @@ impl<'a> Request<'a> {
         ] {
             frame.array(array)?;
         }
-        if let Some((types, offsets, markers)) = decision {
-            frame.array(types)?;
-            frame.array(offsets)?;
-            frame.array(markers)?;
+        if let Some(d) = decision {
+            for array in [
+                d.types,
+                d.offsets,
+                d.markers,
+                d.prefix_lengths,
+                d.image_refs,
+                d.image_grids,
+                d.image_pixel_offsets,
+            ] {
+                frame.array(array)?;
+            }
+            frame.array(d.image_pixels)?;
         }
         Ok(frame)
     }
@@ -281,11 +301,18 @@ impl<'a> Request<'a> {
             raw_indices: reader.array()?,
         };
         if tag == DECIDE {
-            let types = reader.array()?;
-            let offsets = reader.array()?;
-            let markers = reader.array()?;
+            let arrays = DecideArrays {
+                types: reader.array()?,
+                offsets: reader.array()?,
+                markers: reader.array()?,
+                prefix_lengths: reader.array()?,
+                image_refs: reader.array()?,
+                image_grids: reader.array()?,
+                image_pixel_offsets: reader.array()?,
+                image_pixels: reader.array()?,
+            };
             reader.finish()?;
-            return Ok(Self::Decide(batch, types, offsets, markers));
+            return Ok(Self::Decide(batch, arrays));
         }
         reader.finish()?;
         match tag {

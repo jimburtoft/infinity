@@ -199,6 +199,29 @@ runs on its persistent Python pool thread; plugins may execute synchronously
 there or retain the envelope for deferred completion. Plugins that manage their
 own asynchronous work must drain it in `close` and release model resources.
 
+### Typed decisions (`decide`)
+
+Decision models (`model_type` `decision`) receive route `decide`. Every row of the result
+is `[logit_0 .. logit_{k-1}, (padding), action_probability]`, width `max_k + 1`, where
+`k = marker_offsets[i + 1] - marker_offsets[i]`. Two layouts, named by `payload["layout"]`:
+
+- `padded` (Laya): the padded arrays above plus `question_types`, `marker_offsets` and
+  `markers` (sequence-relative marker positions).
+- `flat` (block decisions, e.g. `--decision-protocol strands`): `input_ids` is the packed,
+  unpadded id stream and `cumulative_seq_lengths` its `batch_size + 1` offsets;
+  `attention_mask`, `token_type_ids` and `position_ids` are empty. `prefix_lengths[i]` is
+  sequence `i`'s shared-state length (identical leading ids mark one request's questions);
+  `markers` holds its readout rows `0..k`. A warmup row has `prefix_length` 0 and no
+  markers. Images: `image_refs` is `(sequence, first placeholder, image)` triples; image
+  `j` has `image_grids[2j:2j+2]` = (patch rows, patch columns) and
+  `image_pixels[image_pixel_offsets[j]:image_pixel_offsets[j+1]]`, 16 x 16 x 3 float32
+  patches in [0, 1] (Gemma 4 layout). Each distinct image appears once per batch.
+
+`INFINITY_PYTHON_STARTUP_TIMEOUT_SECONDS` (default 3600) and
+`INFINITY_PYTHON_INFERENCE_TIMEOUT_SECONDS` (default 60) override the worker RPC
+deadlines; an inference timeout retires the replica, so plugins that compile per shape
+should compile their whole shape grid at startup.
+
 ### Optional replica capability discovery
 
 The selected plugin module may export a `capabilities(config_json)` hook returning
