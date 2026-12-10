@@ -1,4 +1,5 @@
-"""AWS Neuron (Trainium2) backend for Infinity v3 Laya typed decisions.
+"""AWS Neuron (Trainium2) backend for Infinity v3 typed decisions: Laya (default) and Strands Decider
+(`"executor": "strands"`, see `strands.py`).
 
 Infinity's router builds the Laya sequences, schedules batches and post-processes the answers. This plugin
 runs the ModernBERT encoder and the Laya decision head on one NeuronCore with PyTorch Native
@@ -72,6 +73,10 @@ def _visible_cores(config: dict) -> int:
 def capabilities(config_json: str) -> dict:
     """Inside a child created by process_groups, NEURON_RT_VISIBLE_CORES pins exactly one logical core."""
     config = json.loads(config_json or "{}")
+    if config.get("executor") == "strands":
+        from . import strands
+
+        return strands.capabilities(config)
     if os.environ.get("NEURON_RT_VISIBLE_CORES"):
         return {"visible_device_count": 1, "supports_replication": False}
     return {"visible_device_count": _visible_cores(config), "supports_replication": True}
@@ -80,6 +85,10 @@ def capabilities(config_json: str) -> dict:
 def process_groups(config_json: str):
     """One child per logical NeuronCore; the device must not be initialised in the router."""
     config = json.loads(config_json or "{}")
+    if config.get("executor") == "strands":
+        from . import strands
+
+        return strands.process_groups(config)
     lnc = int(config.get("lnc", 1))
     n = _visible_cores(config)
     # NEURON_RT_VISIBLE_CORES indexes logical cores at the process's LNC: child i owns logical core i
@@ -381,6 +390,11 @@ def _bucket(buckets, x):
     return buckets[i]
 
 
-def create_executor(**kwargs) -> NeuronLayaExecutor:
+def create_executor(**kwargs):
     config = json.loads(kwargs.get("config_json") or "{}")
+    if config.get("executor") == "strands":
+        from .strands import StrandsExecutor
+
+        return StrandsExecutor(kwargs["model_path"], config, kwargs.get("serving_limits"),
+                               kwargs.get("model_type", ""))
     return NeuronLayaExecutor(kwargs["model_path"], config, kwargs.get("serving_limits"), kwargs.get("model_type", ""))
