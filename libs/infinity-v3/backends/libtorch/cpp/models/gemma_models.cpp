@@ -1865,8 +1865,10 @@ public:
     vision_clipped = cfg.boolean("vision_config.use_clipped_linears", false);
     // The fork's Gemma4 option-token decision path always requests causal
     // hidden states; embedding requests retain their bidirectional contract.
+    // strands-decider also runs the causal decoder path; its block mask replaces causality.
     causal = legacy ? !boolean("use_bidirectional_attention", false)
-                    : !embedding2 && cfg.string("_decision.kind") == "option_tokens";
+                    : !embedding2 && (cfg.string("_decision.kind") == "option_tokens" ||
+                                      cfg.string("_decision.kind") == "strands");
     block_bidirectional = cfg.string("_decision_attention_mode") == "block_bidirectional";
     block_all_layers = block_bidirectional && cfg.boolean("_decision_block_all_layers", false);
     for (const auto& p : {"model.language_model.", "language_model.", "model.", ""}) {
