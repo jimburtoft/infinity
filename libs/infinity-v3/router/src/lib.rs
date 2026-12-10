@@ -125,6 +125,17 @@ fn check_strands_protocol(root: &Path, protocol: Option<&DecisionProtocol>) -> a
     Ok(())
 }
 
+/// Whether the decision backend runs a vision tower: LibTorch's Gemma4 does; a Python backend
+/// plugin says so with `"vision": true` in --python-config.
+fn backend_has_vision(kind: infinity_v3_backend::BackendKind, python_config: Option<&str>) -> bool {
+    match kind {
+        infinity_v3_backend::BackendKind::Libtorch => true,
+        infinity_v3_backend::BackendKind::PythonBackend => python_config
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+            .is_some_and(|c| c["vision"] == true),
+    }
+}
+
 fn config_is_gemma4(root: &Path) -> bool {
     fs::read(root.join("config.json"))
         .ok()
@@ -713,6 +724,7 @@ async fn initialize_model(
                 max_input_length,
                 multimodal_config.clone(),
                 decision_protocol,
+                backend_has_vision(backend_kind, python_config.as_deref()),
             )?
             .with_vela_policy(vela_policy),
         ))

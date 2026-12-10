@@ -178,6 +178,7 @@ impl SystemOne {
         max_input_length: usize,
         multimodal_config: infinity_v3_core::multimodal::MultimodalConfig,
         protocol: Option<crate::DecisionProtocol>,
+        backend_vision: bool,
     ) -> anyhow::Result<Self> {
         if path.join("rl_agent_config.json").exists() {
             Ok(Self::Laya(Laya::load(path, tokenizer, max_input_length)?))
@@ -187,6 +188,7 @@ impl SystemOne {
                 tokenizer,
                 max_input_length,
                 multimodal_config,
+                backend_vision,
             )?)))
         } else if matches!(protocol, Some(crate::DecisionProtocol::Onejev)) {
             Ok(Self::Onejev(

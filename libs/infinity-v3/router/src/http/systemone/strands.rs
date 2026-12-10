@@ -86,6 +86,7 @@ impl Strands {
         mut tokenizer: Tokenizer,
         max_input_length: usize,
         multimodal_config: infinity_v3_core::multimodal::MultimodalConfig,
+        backend_vision: bool,
     ) -> anyhow::Result<Self> {
         let config: Config =
             serde_json::from_slice(&std::fs::read(path.join("decision_config.json"))?)?;
@@ -152,7 +153,12 @@ impl Strands {
             );
         }
         let takes_images = config.inputs.iter().any(|i| i == "image");
-        let images = if takes_images && path.join("processor_config.json").exists() {
+        // A backend without a vision tower fails the batch, which retires the replica pool:
+        // refuse images here instead (NO_VISION) unless the backend declares one.
+        let images = if takes_images
+            && backend_vision
+            && path.join("processor_config.json").exists()
+        {
             match infinity_v3_core::multimodal::Gemma4ImageProcessor::load(path, multimodal_config)
             {
                 Ok(processor) => Some(processor),
@@ -1140,7 +1146,7 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var("STRANDS_CHECKPOINT_DIR")?);
         let tokenizer = Tokenizer::from_file(root.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let model = Strands::load(&root, tokenizer, 1 << 20, Default::default())?;
+        let model = Strands::load(&root, tokenizer, 1 << 20, Default::default(), true)?;
         let (mut text_q, mut image_q, mut bad) = (0, 0, 0);
         for (line, row) in std::fs::read_to_string(root.join("golden_vectors.jsonl"))?
             .lines()
@@ -1199,7 +1205,7 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var("STRANDS_CHECKPOINT_DIR")?);
         let tokenizer = Tokenizer::from_file(root.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let model = Strands::load(&root, tokenizer, 1 << 20, Default::default())?;
+        let model = Strands::load(&root, tokenizer, 1 << 20, Default::default(), true)?;
         let mut checked = 0;
         for row in std::fs::read_to_string(root.join("golden_vectors.jsonl"))?.lines() {
             let row: Value = serde_json::from_str(row)?;
