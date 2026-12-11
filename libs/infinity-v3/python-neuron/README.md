@@ -55,10 +55,75 @@ export INFINITY_PYTHONPATH=~/infinity-plugins
 
 Executors add their own keys.
 
+## Executors
+
+Registration order is detection order; `"model"` in `--python-config` overrides detection.
+
+| Name | Serves | Detected when |
+|---|---|---|
+| `echo` | `decide` (CPU test executor, no model) | never (select with `"model": "echo"`) |
+| `encoder` | `embed` (embedding models), `predict` (sequence classifiers / rerankers) | `config.json` `model_type` is in the encoder allowlist, the checkpoint has no remote code (`auto_map`) and no `rl_agent_config.json` |
+
+### Encoder executor (`infinity_v3_neuron.encoder`)
+
+Runs Hugging Face encoder checkpoints with their native transformers implementation (`AutoModel` for embeddings,
+`AutoModelForSequenceClassification` for classifiers), compiled with `torch.compile(backend="neuron")`.
+The allowlist is `ENCODER_MODEL_TYPES`: `bert`, `roberta`, `xlm-roberta`, `distilbert`, `electra`, `modernbert`.
+Other native transformers architectures may work with `"model": "encoder", "allow_any_arch": true`.
+
+```bash
+./target/release/infinity_v3 --model-id BAAI/bge-small-en-v1.5 --backend python-backend \
+  --python-config '{"backend":"neuron","lnc":1}' --port 8000
+```
+
+Every batch runs on a static `[batch bucket, sequence bucket]` rectangle, because Neuron compiles one graph per
+input shape. A batch takes the smallest sequence bucket that holds its longest sequence and is split into chunks of
+the largest batch bucket compiled for that length; each chunk is padded to the next batch bucket. Pooling (`cls`,
+`mean`, `last_token`) and the float32 cast run inside the compiled graph. The router normalizes the vectors.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `seq_buckets` | `[64, 128, 256, 512]` | Sequence buckets, clipped to the input cap. The grid always ends at the input cap rounded up to a multiple of 64, bounded by the position table (`max_position_embeddings`, minus `pad_token_id + 1` for RoBERTa / XLM-R) |
+| `batch_buckets` | `[1, 2, 4, 8, 16, 32]` | Batch buckets |
+| `max_tokens` | `16384` | Largest `batch * seq` shape compiled; larger batches are split into more forwards |
+| `dtype` | Infinity's `--dtype` | `float32` or `bfloat16`. `float16` is rejected; use `bfloat16` |
+| `warmup` | `true` | Compile every pooled (or classifier) shape at startup |
+| `warmup_tokens` | `false` | Also compile the token-embedding variant at startup |
+| `allow_any_arch` | `false` | Accept a native transformers `model_type` outside the allowlist |
+| `compile` | `true` | `false` runs eagerly on CPU (tests only) |
+
+Limits:
+
+- **Static shapes.** Warmup compiles every bucket shape (24 with the defaults and a 512-token input cap). Each one is a
+  separate neuronx-cc compile: seconds to a minute for small models, minutes for large ones. Shrink the grid with
+  `seq_buckets` / `batch_buckets` when warmup is too slow. Compiled graphs are cached across restarts by the
+  Neuron compile cache.
+- **Token embeddings** (raw / multi-vector outputs) use a separate token-level graph. It is not compiled at warmup
+  unless `warmup_tokens` is set, so the first request at each shape compiles inside the inference deadline and can
+  fail. Set `warmup_tokens` when serving token embeddings.
+- **SPLADE pooling is not supported.**
+- **Remote-code checkpoints** (`trust_remote_code`, e.g. GTE `"new"`) are not loaded.
+
+Validated on a trn2.3xlarge (Neuron SDK 2.34 DLAMI, torch-neuronx 2.14.3.1, transformers 5.24.1, LNC=1, 8 replicas)
+through the router (`/embeddings`, `/rerank`), against CPU fp32 transformers on 64 texts of 3-120 words:
+
+| Checkpoint | Architecture | Route | dtype | Agreement with CPU fp32 | Cold warmup (1 replica) |
+|---|---|---|---|---|---|
+| `BAAI/bge-small-en-v1.5` | BERT, CLS pooling | embed | float32 | cosine 1.0000000 (min), max abs 2e-7 | 540 s |
+| `BAAI/bge-small-en-v1.5` | BERT, CLS pooling | embed | bfloat16 | cosine >= 0.99995 | 560 s |
+| `sentence-transformers/all-MiniLM-L6-v2` | BERT, mean pooling | embed | bfloat16 | cosine >= 0.99994 | 200 s |
+| `intfloat/multilingual-e5-small` | BERT (multilingual), mean pooling | embed | bfloat16 | cosine >= 0.99998 | 560 s |
+| `BAAI/bge-reranker-base` | XLM-RoBERTa, sequence classification | rerank | bfloat16 | raw score max abs 0.064 (scores ~ -10..10), top-10 order identical, Spearman 0.9994 | 941 s |
+
+Later starts load the compiled graphs from the cache (`TORCH_NEURONX_NEFF_CACHE_DIR`): 70-120 s for 8 replicas.
+DistilBERT, ELECTRA, RoBERTa and ModernBERT are on the allowlist but not yet validated on hardware.
+
 ## Adding a model executor
 
 ```python
 # my_models/plugin.py
+import os
+
 from infinity_v3_neuron import register_executor
 
 def detect(model_path):
@@ -72,13 +137,11 @@ The executor class follows the Python backend executor protocol (`submit(route, 
 and `placement`. Executors should compile every shape they can be asked for during construction or warmup:
 a cold Neuron compile inside Infinity's per-batch inference deadline fails the replica pool.
 
-`infinity_v3_neuron.echo` (`"model": "echo"`) is a CPU test executor for the decide route.
-
 ## Tests
 
 ```bash
 cd libs/infinity-v3
-PYTHONPATH=python-neuron:python python -m unittest discover -s python-neuron/tests
+PYTHONPATH=python-neuron:python python -m unittest discover -s python-neuron/tests  # encoder tests need torch + transformers (skipped otherwise)
 INFINITY_PYTHONPATH=<site-packages with both packages> INFINITY_PYTHON_DECISION_MODEL=/tmp \
 INFINITY_PYTHON_CONFIG='{"backend":"neuron","model":"echo"}' \
   cargo test --locked -p infinity-v3-backend-python --test python_smoke

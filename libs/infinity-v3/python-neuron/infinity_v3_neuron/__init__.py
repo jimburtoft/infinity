@@ -196,4 +196,10 @@ def create_executor(**kwargs) -> Any:
     return _resolve(name)(**kwargs)
 
 
+def _detect_encoder(model_path: str) -> bool:
+    from .encoder import detect  # numpy + stdlib only; torch is imported by the executor
+    return detect(model_path)
+
+
 register_executor("echo", "infinity_v3_neuron.echo:EchoExecutor")
+register_executor("encoder", "infinity_v3_neuron.encoder:EncoderExecutor", detect=_detect_encoder)
