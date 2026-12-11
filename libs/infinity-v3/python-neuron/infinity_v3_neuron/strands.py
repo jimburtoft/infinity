@@ -52,6 +52,14 @@ _ONE_THREAD = {k: "1" for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_
                                 "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS")}
 
 
+def _same_images(a: list | None, b: list | None) -> bool:
+    """Two rows' images are the same (same placeholders and patches): their state is one pass."""
+    if not a or not b:
+        return not a and not b
+    return len(a) == len(b) and all(
+        x[:3] == y[:3] and (x[3] is y[3] or np.array_equal(x[3], y[3])) for x, y in zip(a, b))
+
+
 def is_strands(config: dict) -> bool:
     return config.get("executor") == "strands"
 
@@ -244,12 +252,22 @@ class StrandsExecutor:
             if any(counts):
                 raise ValueError("the strands executor takes block decisions (layout 'flat')")
             return out
-        if len(np.asarray(payload["image_refs"])):
+        # Images: (sequence, first placeholder, image) triples, each image's patch grid and its
+        # HWC 16 x 16 x 3 patches in [0, 1] (Infinity's Gemma 4 processor).
+        refs = np.asarray(payload["image_refs"]).reshape(-1, 3)
+        by_row: dict[int, list] = {}
+        if len(refs):
             from strands_decider.core import NO_VISION
 
             if not getattr(self.backend, "takes_images", False):
                 raise ValueError(NO_VISION)
-            raise NotImplementedError("image passthrough to the vision backend: Task 016")
+            grids = np.asarray(payload["image_grids"]).reshape(-1, 2)
+            poffs = np.asarray(payload["image_pixel_offsets"]).reshape(-1)
+            pix = np.asarray(payload["image_pixels"])
+            for seq, start, img in refs.tolist():
+                r, c = (int(v) for v in grids[img])
+                patches = pix[poffs[img]:poffs[img + 1]].reshape(r * c, -1)
+                by_row.setdefault(int(seq), []).append((int(start), r, c, patches))
         ids = np.asarray(payload["input_ids"]).reshape(-1)
         cu = np.asarray(payload["cumulative_seq_lengths"]).reshape(-1)
         prefix = np.asarray(payload["prefix_lengths"]).reshape(-1)
@@ -265,7 +283,8 @@ class StrandsExecutor:
                 raise ValueError("row %d: prefix %d of %d tokens" % (i, p, len(row)))
             state = row[:p]
             if groups and len(groups[-1][0]) == p and np.array_equal(
-                    ids[cu[groups[-1][1][0]]:cu[groups[-1][1][0]] + p], state):
+                    ids[cu[groups[-1][1][0]]:cu[groups[-1][1][0]] + p], state) and (
+                    _same_images(by_row.get(groups[-1][1][0]), by_row.get(i))):
                 groups[-1][1].append(i)
             else:
                 groups.append((state.tolist(), [i]))
@@ -274,7 +293,9 @@ class StrandsExecutor:
         for state, rows in groups:
             questions = [ids[cu[i] + int(prefix[i]):cu[i + 1]].tolist() for i in rows]
             t = time.perf_counter()
-            hidden = self.backend.forward(state, questions)
+            imgs = by_row.get(rows[0])
+            hidden = (self.backend.forward_patches(state, questions, imgs) if imgs
+                      else self.backend.forward(state, questions))
             t_fwd += time.perf_counter() - t
             z = self._readout(np.asarray(hidden, dtype=np.float32))
             for j, i in enumerate(rows):

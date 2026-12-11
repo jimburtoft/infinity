@@ -77,6 +77,31 @@ def test_warmup_rows_and_images(executor):
         ex._decide(p)
 
 
+def test_images_go_to_forward_patches(executor):
+    """Rows with images call forward_patches with each image's (placeholder start, grid, HWC
+    patches); rows sharing a state but not its images are separate passes."""
+    ex, fake, _ = executor
+    seen = []
+    fake.takes_images = True
+    fake.forward_patches = lambda state, qs, imgs: seen.append((list(state), qs, imgs)) or (
+        fake.forward(state, qs))
+    s = [2, 105, 9, 9, 9, 9, 7]
+    rows = [s + [11], s + [12], s + [13]]
+    p = payload(rows, [7, 7, 7], [2, 2, 2])
+    pix_a = np.arange(9 * 768, dtype=np.float32) / 1e4
+    pix_b = pix_a[::-1].copy()
+    p["image_refs"] = np.asarray([0, 2, 0, 1, 2, 0, 2, 2, 1])
+    p["image_grids"] = np.asarray([3, 3, 3, 3])
+    p["image_pixel_offsets"] = np.asarray([0, len(pix_a), 2 * len(pix_a)])
+    p["image_pixels"] = np.concatenate([pix_a, pix_b])
+    ex._decide(p)
+    assert [x[1] for x in seen] == [[[11], [12]], [[13]]]
+    (start, r, c, patches) = seen[0][2][0]
+    assert (start, r, c) == (2, 3, 3) and patches.shape == (9, 768)
+    assert np.array_equal(patches.reshape(-1), pix_a)
+    assert np.array_equal(seen[1][2][0][3].reshape(-1), pix_b)
+
+
 def test_copy_layout():
     groups = strands.process_groups({"executor": "strands", "cores": 8, "lnc": 1, "cores_per_copy": 4, "cpusets": ["0-3", "4-7"]})
     assert [g["env"]["STRANDS_NEURON_CORES"] for g in groups] == ["0-3", "4-7"]
