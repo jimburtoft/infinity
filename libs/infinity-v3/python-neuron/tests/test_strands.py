@@ -78,9 +78,11 @@ def test_warmup_rows_and_images(executor):
 
 
 def test_copy_layout():
-    groups = strands.process_groups({"executor": "strands", "cores": 8, "lnc": 1, "cores_per_copy": 4})
+    groups = strands.process_groups({"executor": "strands", "cores": 8, "lnc": 1, "cores_per_copy": 4, "cpusets": ["0-3", "4-7"]})
     assert [g["env"]["STRANDS_NEURON_CORES"] for g in groups] == ["0-3", "4-7"]
     assert len({g["env"]["NEURON_RT_ROOT_COMM_ID"] for g in groups}) == 2
+    assert [g["env"]["INFINITY_NEURON_STRANDS_CPUS"] for g in groups] == ["0-3", "4-7"]
+    assert strands._parse_cpus("0-2,5") == {0, 1, 2, 5}
     assert all(g["env"]["OMP_NUM_THREADS"] == "1" and g["env"]["STRANDS_NEURON_HOST_BLAS_THREADS"] == "1"
                for g in groups)
     for bad in ({"cores_per_copy": 3}, {"cores_per_copy": 4, "core_offset": 2}):

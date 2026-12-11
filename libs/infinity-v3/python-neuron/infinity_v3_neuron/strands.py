@@ -21,7 +21,15 @@ Config keys:
     port_base        torch.distributed port of copy 0 (default 29600; copy i uses port_base + i)
     comm_base        collectives root port of copy 0 (default 62182; copy i uses comm_base + 10 * i)
     warm             STRANDS_NEURON_WARM: "default", "none" or "state:question tokens:questions,..."
+    warm_bodies      a jsonl of /v1/systemone request bodies: at startup every copy runs one pass of each
+                     distinct pass shape they reach (rendered with strands_decider.core), so no replica
+                     loads or compiles a graph inside the 60 s inference deadline
+    warm_questions   also warm each warm_bodies request with its first question repeated N times, for
+                     each N listed (default [1])
     env              extra environment for every copy (STRANDS_NEURON_* tuning, e.g. MOE_ROUTED)
+    cpusets          "numa" (default on multi-device hosts): pin each copy (its child and rank workers) to an
+                     equal share of the vCPUs of the NUMA node its NeuronCores attach to (neuron-ls); "none";
+                     or a list of explicit "a-b,c" sets, one per copy
 
 Each copy's host BLAS pool is limited to one thread: the readout is the only host BLAS work, and
 a default pool per copy (one thread per vCPU) spins on every request and takes the other copies'
@@ -70,6 +78,9 @@ def process_groups(config: dict) -> list[dict]:
         raise ValueError("no room for a %d-core copy" % per)
     port_base, comm_base = int(config.get("port_base", 29600)), int(config.get("comm_base", 62182))
     extra = {str(k): str(v) for k, v in (config.get("env") or {}).items()}
+    pin = config.get("cpusets", "numa")
+    sets = (_numa_cpusets(per, copies, offset, lnc) if pin == "numa" else
+            list(pin) if isinstance(pin, list) else [])
     groups = []
     for i in range(copies):
         lo = offset + i * per
@@ -82,6 +93,7 @@ def process_groups(config: dict) -> list[dict]:
             "NEURON_RT_ROOT_COMM_ID": "127.0.0.1:%d" % (comm_base + 10 * i),
             "NEURON_LOGICAL_NC_CONFIG": str(lnc),
             _COPY_ENV: str(i),
+            **({"INFINITY_NEURON_STRANDS_CPUS": sets[i]} if i < len(sets) and sets[i] else {}),
             **extra,
         }
         groups.append({"env": env, "devices": [0]})
@@ -92,6 +104,51 @@ def capabilities(config: dict) -> dict:
     if os.environ.get(_COPY_ENV) is not None:
         return {"visible_device_count": 1, "supports_replication": False}
     return {"visible_device_count": len(process_groups(config)), "supports_replication": True}
+
+
+def _numa_cpusets(per: int, copies: int, offset: int, lnc: int) -> list[str]:
+    """tools/neuron/cpusets.py's split: each copy gets an equal share of its NUMA node's vCPUs."""
+    import re
+    import subprocess
+
+    try:
+        out = subprocess.run(["neuron-ls"], capture_output=True, text=True, timeout=30).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    core_cpus: dict[int, tuple[int, ...]] = {}
+    for line in out.splitlines():
+        m = re.match(r"\|\s*\d+\s*\|\s*\d+\s*\|\s*(\d+)-(\d+)\s*\|.*?\|\s*([\d,\-]+)\s*\|\s*\d+\s*\|", line)
+        if not m:
+            continue
+        cpus: list[int] = []
+        for part in m.group(3).split(","):
+            a, b = map(int, part.split("-"))
+            cpus += range(a, b + 1)
+        lo, hi = int(m.group(1)), int(m.group(2))
+        # neuron-ls lists logical cores at the host default LNC (2 on trn2); convert to `lnc`
+        scale = 2 // lnc if lnc in (1, 2) else 1
+        for c in range(lo * scale, (hi + 1) * scale):
+            core_cpus[c] = tuple(cpus)
+    if not core_cpus:
+        return []
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for i in range(copies):
+        groups.setdefault(core_cpus.get(offset + i * per, ()), []).append(i)
+    sets = [""] * copies
+    for cpus, members in groups.items():
+        share = len(cpus) // len(members)
+        for j, i in enumerate(members):
+            sets[i] = ",".join(map(str, cpus[j * share:(j + 1) * share]))
+    return sets
+
+
+def _parse_cpus(spec: str) -> set[int]:
+    out: set[int] = set()
+    for part in spec.split(","):
+        if part:
+            a, _, b = part.partition("-")
+            out.update(range(int(a), int(b or a) + 1))
+    return out
 
 
 def _limit_blas() -> None:
@@ -110,6 +167,9 @@ class StrandsExecutor:
 
         # This child is a copy of the Rust router with Python embedded: sys.executable is not a
         # Python interpreter, so the backend's spawned rank workers need one named.
+        if os.environ.get("INFINITY_NEURON_STRANDS_CPUS"):
+            # The rank workers spawned below inherit the affinity.
+            os.sched_setaffinity(0, _parse_cpus(os.environ["INFINITY_NEURON_STRANDS_CPUS"]))
         python = config.get("python") or os.path.join(sys.prefix, "bin", "python3")
         multiprocessing.set_executable(python)
         os.environ.setdefault("STRANDS_NEURON_WARM", str(config.get("warm", "default")))
@@ -124,12 +184,46 @@ class StrandsExecutor:
         # Hidden states out; the readout runs here (the core's arithmetic, below).
         self.backend.applies_readout = False
         self._w64 = round_to_bf16(load_readout(model_path)).astype(np.float64).T.copy()
+        if config.get("warm_bodies"):
+            self.backend.warm_s.update(self._warm_bodies(model_path, config, limit))
         self.closed = False
         self.copy = os.environ.get(_COPY_ENV, "0")
         self._t = {"batches": 0, "groups": 0, "rows": 0, "forward_s": 0.0, "host_s": 0.0}
         print("strands copy %s ready in %.0f s (tp %d, cores %s, warm %s)" % (
             self.copy, time.time() - started, self.backend.tp, os.environ.get("STRANDS_NEURON_CORES"),
             {k: round(v, 1) for k, v in self.backend.warm_s.items()}), file=sys.stderr, flush=True)
+
+    def _warm_bodies(self, model_path: str, config: dict, limit: int) -> dict:
+        """One forward (all its passes) per distinct rendered shape of the warm_bodies requests."""
+        from strands_decider.core import Request, load_tokenizer, render
+
+        tok = load_tokenizer(model_path)
+        b, seen, out = self.backend, set(), {}
+        for line in open(config["warm_bodies"], encoding="utf-8"):
+            if not line.strip():
+                continue
+            body = json.loads(line)
+            for n in config.get("warm_questions", [1]):
+                q = dict(body)
+                if n > 1:
+                    first = next(iter(body["questions"].values()))
+                    q["questions"] = {"q%03d" % i: first for i in range(n)}
+                try:
+                    r = render(Request.model_validate(q), tok, max_length=limit)
+                except ValueError:
+                    continue
+                state = list(r.state_ids)
+                qs = [list(x.question_ids) for x in r.questions.values()]
+                # Every pass of the request (forward splits long requests into several), keyed by
+                # the lengths that decide their buckets.
+                key = (len(state), tuple(len(x) for x in qs))
+                if key in seen:
+                    continue
+                seen.add(key)
+                t = time.time()
+                b.forward(state, qs)
+                out["%d/%d/%d" % (len(state), sum(len(x) for x in qs), len(qs))] = time.time() - t
+        return out
 
     def _readout(self, hidden: np.ndarray) -> np.ndarray:
         """strands_decider.core.readout_logits with the weight pre-rounded: z = bf16(W bf16(h))."""
