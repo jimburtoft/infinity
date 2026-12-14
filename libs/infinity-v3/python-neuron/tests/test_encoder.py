@@ -65,9 +65,10 @@ class BucketTest(unittest.TestCase):
         self.assertEqual(enc.seq_buckets(256, 512), [64, 128, 256])
         self.assertEqual(enc.seq_buckets(40, 512), [64])
 
-    def test_long_inputs_add_a_rounded_top_bucket(self):
+    def test_long_inputs_double_up_to_a_rounded_top_bucket(self):
         self.assertEqual(enc.seq_buckets(1000, 8192), [64, 128, 256, 512, 1024])
-        self.assertEqual(enc.seq_buckets(8192, 8192), [64, 128, 256, 512, 8192])
+        self.assertEqual(enc.seq_buckets(8192, 8192), [64, 128, 256, 512, 1024, 2048, 4096, 8192])
+        self.assertEqual(enc.seq_buckets(8192, 8192, [128, 256]), [128, 256, 8192])  # configured grid: no doubling
 
     def test_position_offset_bounds_the_top_bucket(self):
         usable = enc.usable_length({"model_type": "xlm-roberta", "max_position_embeddings": 514, "pad_token_id": 1})

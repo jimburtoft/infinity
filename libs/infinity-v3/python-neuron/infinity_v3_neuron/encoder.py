@@ -46,6 +46,8 @@ DEFAULT_BATCH_BUCKETS = (1, 2, 4, 8, 16, 32)
 DEFAULT_MAX_TOKENS = 16384
 POOLINGS = ("cls", "mean", "last_token")
 _TIMING = os.environ.get("INFINITY_NEURON_TIMING", "0") == "1"
+# Per-architecture compiler flags (see EncoderExecutor.__init__).
+_DEFAULT_CC_FLAGS = {"modernbert": "-O1"}
 
 
 # ------------------------------------------------------------------------------------------------ detection
@@ -112,7 +114,13 @@ def seq_buckets(max_input_length: int | None, usable: int | None,
     a multiple of 64 (bounded by ``usable``) when it exceeds the last bucket."""
     limits = [int(v) for v in (max_input_length, usable) if v]
     cap = min(limits) if limits else max(DEFAULT_SEQ_BUCKETS)
-    buckets = sorted({int(b) for b in (configured or DEFAULT_SEQ_BUCKETS) if 0 < int(b) <= cap})
+    chosen = {int(b) for b in (configured or DEFAULT_SEQ_BUCKETS) if 0 < int(b) <= cap}
+    if not configured:  # long-context checkpoints: keep doubling past the defaults instead of one jump to the cap
+        b = max(DEFAULT_SEQ_BUCKETS) * 2
+        while b < cap:
+            chosen.add(b)
+            b *= 2
+    buckets = sorted(chosen)
     top = _round_up(int(max_input_length), 64) if max_input_length else cap
     if usable:
         top = min(top, int(usable))
@@ -219,6 +227,12 @@ class EncoderExecutor:
             raise ValueError("unsupported dtype %r; use float32 or bfloat16" % dtype_name)
 
         os.environ.setdefault("USE_TF", "0")
+        # Compiler flags for this replica's graphs. ModernBERT at the compiler's default -O2 returns wrong values for
+        # some batch x sequence shapes (e.g. [16, 128], [32, 64]: CLS cosine 0.996-0.998 vs CPU fp32, also in fp32);
+        # -O1 is exact on the same shapes, so it is the default for that architecture. Set "cc_flags" to override.
+        cc_flags = config.get("cc_flags", _DEFAULT_CC_FLAGS.get(str(hf_config.get("model_type")), ""))
+        if cc_flags:
+            os.environ["NEURON_CC_FLAGS"] = (os.environ.get("NEURON_CC_FLAGS", "") + " " + str(cc_flags)).strip()
         import torch
         self.torch = torch
         self.compile = bool(config.get("compile", True))

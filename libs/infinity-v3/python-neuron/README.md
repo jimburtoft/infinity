@@ -88,6 +88,7 @@ the largest batch bucket compiled for that length; each chunk is padded to the n
 | `max_tokens` | `16384` | Largest `batch * seq` shape compiled; larger batches are split into more forwards |
 | `dtype` | Infinity's `--dtype` | `float32` or `bfloat16`. `float16` is rejected; use `bfloat16` |
 | `warmup` | `true` | Compile every pooled (or classifier) shape at startup |
+| `cc_flags` | `-O1` for ModernBERT, else none | Extra `neuronx-cc` flags for this replica's graphs (appended to `NEURON_CC_FLAGS`) |
 | `warmup_tokens` | `false` | Also compile the token-embedding variant at startup |
 | `allow_any_arch` | `false` | Accept a native transformers `model_type` outside the allowlist |
 | `compile` | `true` | `false` runs eagerly on CPU (tests only) |
@@ -114,9 +115,17 @@ through the router (`/embeddings`, `/rerank`), against CPU fp32 transformers on 
 | `sentence-transformers/all-MiniLM-L6-v2` | BERT, mean pooling | embed | bfloat16 | cosine >= 0.99994 | 200 s |
 | `intfloat/multilingual-e5-small` | BERT (multilingual), mean pooling | embed | bfloat16 | cosine >= 0.99998 | 560 s |
 | `BAAI/bge-reranker-base` | XLM-RoBERTa, sequence classification | rerank | bfloat16 | raw score max abs 0.064 (scores ~ -10..10), top-10 order identical, Spearman 0.9994 | 941 s |
+| `sentence-transformers/msmarco-distilbert-base-v4` | DistilBERT, mean pooling | embed | bfloat16 | cosine >= 0.99989 | 410 s |
+| `sentence-transformers/all-distilroberta-v1` | RoBERTa, mean pooling | embed | bfloat16 | cosine >= 0.99992 | 1,241 s |
+| `Alibaba-NLP/gte-modernbert-base` | ModernBERT, CLS pooling (compiled at `-O1`, the default for ModernBERT) | embed | bfloat16 | cosine >= 0.99977 | about 1,100 s |
+| `cross-encoder/ms-marco-electra-base` | ELECTRA, sequence classification | rerank | bfloat16 | top-10 order identical, Spearman 0.9998 | 521 s |
+| `cross-encoder/ms-marco-MiniLM-L6-v2` | BERT, sequence classification | rerank | bfloat16 | top-10 order identical, Spearman 0.9998 | 320 s |
 
 Later starts load the compiled graphs from the cache (`TORCH_NEURONX_NEFF_CACHE_DIR`): 70-120 s for 8 replicas.
-DistilBERT, ELECTRA, RoBERTa and ModernBERT are on the allowlist but not yet validated on hardware.
+ModernBERT is compiled with `-O1` by default: at the compiler's default `-O2` some batch x sequence shapes returned
+wrong values (CLS cosine 0.996-0.998 vs CPU fp32 at e.g. [16, 128], also in fp32); `-O1` is exact on the same shapes
+and costs 1-6 % throughput. Override with `"cc_flags"`. Checkpoints without a `tokenizer.json` (e.g. the original
+`distilbert-base-uncased-finetuned-sst-2-english`) are rejected by the router itself, on any backend.
 
 ## Adding a model executor
 
