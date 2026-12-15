@@ -92,6 +92,7 @@ the largest batch bucket compiled for that length; each chunk is padded to the n
 | `warmup_tokens` | `false` | Also compile the token-embedding variant at startup |
 | `allow_any_arch` | `false` | Accept a native transformers `model_type` outside the allowlist |
 | `fused_attention` | `true` | Run self-attention through the fused NKI kernel (`infinity_v3_neuron.fused_attention`): BERT / RoBERTa / XLM-RoBERTa / ModernBERT with 12 or 16 heads of 64, `bfloat16`, sequence buckets 128 / 256 / 384 / 512 (other shapes keep the transformers attention) |
+| `fused_layernorm` | `true` | BERT / RoBERTa / XLM-RoBERTa: the two post-LayerNorms per layer (`LayerNorm(dense(h) + input)`) run the residual add and LayerNorm as one NKI kernel with fp32 statistics |
 | `compile` | `true` | `false` runs eagerly on CPU (tests only) |
 
 Limits:

@@ -29,6 +29,12 @@ clipped to the same range for ModernBERT local layers (``create_bidirectional_sl
 contiguous within a row (right or left padding, as tokenizers produce). Padding queries get an arbitrary range;
 their outputs differ from the original but no real token reads them.
 
+Mask variants (``INFINITY_NEURON_ATTN_MASK``, read by :func:`patch_model`, or its ``mask_mode`` argument):
+``kb_accum`` (default) / ``kb_pertile`` (additive key bias kb [B, L] = 0 / -32768 from the key-padding vector, added
+inside the QK^T matmul), ``bounds`` (per-query bounds, range_select in the kernel). The key-bias variants serve global
+attention (every BERT / RoBERTa / XLM-RoBERTa layer and ModernBERT global layers); ModernBERT sliding-window layers
+always use ``bounds``. The key-bias path does not need contiguous real tokens.
+
 ``reference=True`` patches with a pure-torch implementation of the same token-major math (any head count, head
 dim, dtype and device), used to test the integration on CPU.
 """
@@ -45,6 +51,7 @@ except ImportError:  # pragma: no cover - other transformers versions
     _active_collector = None
 
 PATCHED_ATTR = "_infinity_fused_attention"
+MASK_ATTR = "_infinity_attn_mask"
 
 
 def _attention_classes() -> tuple[tuple[type, ...], tuple[type, ...]]:
@@ -112,6 +119,12 @@ def query_bounds(valid: torch.Tensor, radius: int | None = None) -> tuple[torch.
     return _kernels().row_bounds(valid, radius)
 
 
+def key_bias(valid: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """Additive key bias kb [B, L] (0 real key, -32768 padding; a row without real keys keeps key 0) from the
+    key-padding vector ``valid`` [B, L]. Tensor ops only (fullgraph-compilable)."""
+    return _kernels().key_bias(valid, dtype)
+
+
 # ------------------------------------------------------------------------------------------------ forwards
 def _kernel_ok(module: Any, hidden_states: torch.Tensor, n_heads: int, head_dim: int, attention_mask: Any,
                reference: bool) -> bool:
@@ -140,7 +153,14 @@ def _bert_forward(self, hidden_states, attention_mask=None, cache=None, past_key
     q = self.query(hidden_states) * self.scaling      # 0.125 for head dim 64: exact in bfloat16
     k = self.key(hidden_states)
     v = self.value(hidden_states)
-    lo, hi = query_bounds(key_valid(attention_mask, batch, length, hidden_states.device))
+    valid = key_valid(attention_mask, batch, length, hidden_states.device)
+    mode = getattr(self, MASK_ATTR, "bounds")
+    if mode != "bounds":
+        kb = key_bias(valid, v.dtype)
+        if reference:
+            return K.attn_ref_kb(q, k, v, kb, n_heads), None
+        return K.attn_tt_kb(q, k, v, kb, n_heads, mode), None
+    lo, hi = query_bounds(valid)
     if reference:
         out = K.attn_ref(q, k, v, lo, hi, n_heads)
     else:
@@ -163,6 +183,15 @@ def _modernbert_forward(self, hidden_states, position_embeddings=None, attention
     # local layers: eager / sdpa masks keep |i - j| <= config.sliding_window (self.sliding_window is that + 1, the
     # flash-attention convention)
     radius = None if self.sliding_window is None else int(self.config.sliding_window)
+    mode = getattr(self, MASK_ATTR, "bounds")
+    if radius is None and mode != "bounds":   # global layer: key-bias masking (sliding layers keep the bounds)
+        kb = key_bias(key_valid(attention_mask, batch, length, hidden_states.device), qkv.dtype)
+        if reference:
+            q, k = K.rope_ref(qkv, cos, sin, n_heads, scale=head_dim ** -0.5)
+            out = K.attn_ref_kb(q, k, qkv[..., 2 * n_heads * head_dim:], kb, n_heads)
+        else:
+            out = K.attn_ttr_kb(qkv, cos, sin, kb, n_heads, mode)
+        return self.out_drop(self.Wo(out)), None
     lo, hi = query_bounds(key_valid(attention_mask, batch, length, hidden_states.device, banded=radius is not None),
                           radius)
     if reference:
@@ -182,19 +211,29 @@ def _module_supported(module: Any, n_heads: int, head_dim: int, reference: bool)
     return head_dim == K.D and n_heads in K.HEAD_COUNTS and weight is not None and weight.dtype == torch.bfloat16
 
 
-def patch_model(model: Any, model_type: str | None = None, reference: bool = False) -> bool:
+def patch_model(model: Any, model_type: str | None = None, reference: bool = False,
+                mask_mode: str | None = None) -> bool:
     """Patch the self-attention modules of ``model`` in place; returns whether any module was patched.
+
+    ``mask_mode`` selects the kernel masking variant ("bounds", "kb_pertile", "kb_accum"); default: the
+    INFINITY_NEURON_ATTN_MASK environment variable, else "kb_accum" (see the module docstring). It is fixed per module
+    at patch time, so set the variable before patching (and before compiling).
 
     ``model_type`` is the checkpoint's ``config.model_type`` (informational; modules are matched by class).
     Without ``reference`` only modules the kernel can serve (head dim 64, 12 or 16 heads, bfloat16 weights) are
     patched and the kernels are registered as torch custom ops (needs nki and torch-neuronx). Patched module names
     are listed in ``patched_modules(model)``. Idempotent."""
     del model_type
-    _kernels()   # import before any trace
+    K = _kernels()   # import before any trace
+    if mask_mode is None:
+        mask_mode = K.mask_mode()
+    if mask_mode not in K.MASK_MODES:
+        raise ValueError("mask_mode must be one of %s, got %r" % (K.MASK_MODES, mask_mode))
     bert_style, modern = _attention_classes()
     names = []
     for name, module in model.named_modules():
         if hasattr(module, PATCHED_ATTR):
+            setattr(module, MASK_ATTR, mask_mode)
             names.append(name)
             continue
         if bert_style and isinstance(module, bert_style):
@@ -213,6 +252,7 @@ def patch_model(model: Any, model_type: str | None = None, reference: bool = Fal
             continue
         module._infinity_original_forward = module.forward
         setattr(module, PATCHED_ATTR, "reference" if reference else "kernel")
+        setattr(module, MASK_ATTR, mask_mode)
         module.forward = types.MethodType(forward, module)
         names.append(name)
     if names and not reference:
@@ -233,4 +273,6 @@ def unpatch_model(model: Any) -> None:
             module.forward = module._infinity_original_forward
             del module._infinity_original_forward
             delattr(module, PATCHED_ATTR)
+            if hasattr(module, MASK_ATTR):
+                delattr(module, MASK_ATTR)
     model.__dict__.pop("_infinity_fused_attention_modules", None)

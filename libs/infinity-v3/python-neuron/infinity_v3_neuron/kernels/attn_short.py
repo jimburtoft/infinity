@@ -65,6 +65,21 @@ Head groups (largest G with G | H, G*L <= 1024 and G*64*4 <= 2048; even G prefer
     masked S G*L*4 (3 KiB), P and P^T G*L*2 (1.5 KiB each), bounds chunk <= 4 KiB, per-row tables 5 x nt*256 B:
     ~22 KiB at H = 12, L = 128 and ~30 KiB at L = 512.
 Limits: D == 64, L % 128 == 0, L <= 512, inference only. All loops are compile-time loops.
+
+Key-bias masking (``mask`` != "bounds"; global / key-padding attention only, sliding windows keep the bounds path).
+The mask is rank 1: s[i, j] += kb[r, j] with kb = 0 for real keys and KB_NEG = -32768 (exact in bf16) for padding
+keys, added on the TensorEngine so S comes back masked from PSUM and no range_select pass is needed:
+  attn_tt_kbp_kernel / attn_ttr_kbp_kernel   "kb_pertile": per-head QK^T with K = 65 contraction rows. Q^T row 64
+        is 1.0, K^T row 64 is kb (replicated over the G heads); one full-array matmul per head per query tile (the
+        K = 64 head-pair row tiling is not used; per-head [128, 64] transposes).
+  attn_tt_kba_kernel / attn_ttr_kba_kernel   "kb_accum": the row-tiled head-pair QK^T is kept. Per query tile, per
+        PSUM half (s_ev / s_od), first one rank-1 matmul writes the bias (stationary = a 1.0 row, moving = kb
+        replicated over the NP pairs, accumulate=False; row tile at partition 0 for s_ev, 64 for s_od), then the K = 64
+        data matmuls accumulate onto it (accumulate=True). 2 extra matmuls per query tile (2*NP at L = 384).
+  kb [n, L] bf16 (key_bias). The softmax max is one tensor_reduce(max, negate) per PSUM tile read from PSUM (2 per
+  query tile row-tiled, 1 per-head) instead of G range_select + 1 negate; exp reads S straight from PSUM.
+  Real scores are |s| << 2^14, so a padding key's exp(s + KB_NEG - max) is exactly 0.0 in fp32. A row with no real
+  key must keep key 0 (key_bias does).
 """
 
 import os
@@ -95,6 +110,9 @@ ROPE_HALF = D // 2
 QSCALE = 0.125         # D ** -0.5 = 2 ** -3: exact in bf16, folded into the q rotary tables
 _FP32_MIN = float(np.finfo(np.float32).min)
 MAX_TILES = 1 << 12    # query tiles (BH * nt) per kernel call; larger batches are split into whole-row calls
+MASK_MODES = ("bounds", "kb_pertile", "kb_accum")
+KB_FMAX = 512         # moving free size limit of one matmul
+KB_NEG = -32768.0      # padding-key bias in score units: -2 ** 15, exact in bf16 (-30000 is not: it rounds to -29952)
 
 
 def kernel_assert(condition, error_text):
@@ -146,11 +164,17 @@ def _rope_tile(x, c, sw, nt, G, eng):
     return xr
 
 
-def _body(qa, ka, v, bnd, rowtile=True, rope=False):
+def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
     """Shared kernel body (see the module docstring). Without ``rope``: qa / ka are q / k [n, L, H*D] and v is
     [n, L, H*D] or the fused projection [n, L, 3*H*D]. With ``rope``: qa / ka are the cos / sin tables [n or 1, L, D]
     fp32 and v is the raw fused projection [n, L, 3*H*D] (q / k / v at column 0 / H*D / 2*H*D).
+    ``mask`` "bounds": bnd is the packed per-query bounds [128, n*H*nt*2] fp32 (range_select); "kb_pertile" /
+    "kb_accum": bnd is the key bias kb [n, L] in v's dtype, added on the TensorEngine (module docstring).
     The head count H follows from the tensor widths (D = 64 is fixed)."""
+    kernel_assert(mask in MASK_MODES, "mask must be one of %s" % (MASK_MODES,))
+    kbm = mask != "bounds"
+    if mask == "kb_pertile":
+        rowtile = False
     n_rows, L, VW = v.shape
     HD = VW // 3 if rope else qa.shape[-1]
     kernel_assert(HD % D == 0, "row width must be a multiple of 64")
@@ -173,7 +197,11 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
     d = D
     BH = n_rows * H
     nt = L // P
-    kernel_assert(tuple(bnd.shape) == (P, BH * nt * 2), "bnd must be [128, n*H*nt*2]")
+    if kbm:
+        kernel_assert(tuple(bnd.shape) == (n_rows, L), "kb must be [n, L]")
+        kernel_assert(bnd.dtype == v.dtype, "kb must have the activation dtype")
+    else:
+        kernel_assert(tuple(bnd.shape) == (P, BH * nt * 2), "bnd must be [128, n*H*nt*2]")
     out = nl.ndarray((n_rows * L, HD), dtype=v.dtype, buffer=nl.shared_hbm)
     BCOLS = BH * nt * 2
 
@@ -200,6 +228,14 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
     # rotary tables: shared tables load once per program; per-row tables by the first group of each row (programs
     # start on a row boundary when bh_per % H == 0, otherwise reload per group; a trace-time condition)
     tab_rows = n_tab == n_rows
+    kacc = kbm and rt  # kb_accum: rank-1 bias matmuls into the row-tiled S halves
+
+    if kacc:
+        # rows 0 and 64 of `ones` / `kbt` are the stationary / moving operands of the bias matmuls of the two row
+        # tiles (a row-tiled matmul reads its operands at SBUF partition tile_position[0])
+        ones = nl.ndarray((P, P), dtype=v.dtype, buffer=nl.sbuf)
+        nisa.memset(dst=ones[...], value=1.0)
+    kbt = None
 
     bt = None
     ck = swk = cq = swq = None
@@ -207,9 +243,16 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
     for gi in range(NG):
         bh0 = prg * bh_per + gi * G
         r, h0 = bh0 // H, bh0 % H
+        new_row = gi == 0 or (gi * G) % H == 0 or bh_per % H != 0   # trace-time: first group of a row
+
+        # kb_accum: key bias of row r, replicated over the NP head pairs (stride-0 read), at partitions 0 and 64
+        if kacc and new_row:
+            kbt = nl.ndarray((P, NP, L), dtype=v.dtype, buffer=nl.sbuf)   # fresh per row: no WAR on the old row
+            for e in range(2):
+                nisa.dma_copy(dst=kbt[e * d:e * d + 1, :, :], src=bnd.ap([[L, 1], [0, NP], [1, L]], offset=r * L))
 
         # ---- bounds [128, ng*GT*2] once per CG groups: one contiguous run per partition ----
-        if gi % CG == 0:
+        if not kbm and gi % CG == 0:
             gi0 = gi
             ng = min(CG, NG - gi)
             bt = nl.ndarray((P, ng * GT * 2), dtype=nl.float32, buffer=nl.sbuf)
@@ -263,9 +306,17 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
             nisa.tensor_copy(dst=qt2[...], src=qt2_ps[...], engine=nisa.engine.scalar)
             nisa.tensor_copy(dst=kt2[...], src=kt2_ps[...], engine=nisa.engine.vector)
         else:
-            # per-head layout: qt[c, hl*L + i] = q[head hl, token i, dim c]
+            # per-head layout: qt[c, hl*L + i] = q[head hl, token i, dim c]. kb_pertile adds contraction row 64:
+            # qt[64, :] = 1.0, kt[64, hl*L + j] = kb[r, j] (K = 65)
+            KA = d + 1 if kbm else d
             qt_ps = nl.ndarray((d, GT, P), dtype=v.dtype, buffer=nl.psum)
             kt_ps = nl.ndarray((d, GT, P), dtype=v.dtype, buffer=nl.psum)
+            qt = nl.ndarray((KA, GL), dtype=v.dtype, buffer=nl.sbuf)
+            kt = nl.ndarray((KA, GL), dtype=v.dtype, buffer=nl.sbuf)
+            if kbm:
+                nisa.memset(dst=qt[d:KA, :], value=1.0, engine=nisa.engine.gpsimd)
+                nisa.dma_copy(dst=kt.ap([[GL, 1], [L, G], [1, L]], offset=d * GL),
+                              src=bnd.ap([[L, 1], [0, G], [1, L]], offset=r * L))
             for hl in range(G):
                 for kb in range(nt):
                     j = hl * nt + kb
@@ -273,10 +324,8 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
                                       engine=nisa.engine.tensor)
                     nisa.nc_transpose(dst=kt_ps[:, j, :], data=ktok[:, kb, hl * d:(hl + 1) * d],
                                       engine=nisa.engine.tensor)
-            qt = nl.ndarray((d, GL), dtype=v.dtype, buffer=nl.sbuf)
-            kt = nl.ndarray((d, GL), dtype=v.dtype, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=qt[...], src=qt_ps[...], engine=nisa.engine.scalar)
-            nisa.tensor_copy(dst=kt[...], src=kt_ps[...], engine=nisa.engine.vector)
+            nisa.tensor_copy(dst=qt[0:d, :], src=qt_ps[...], engine=nisa.engine.scalar)
+            nisa.tensor_copy(dst=kt[0:d, :], src=kt_ps[...], engine=nisa.engine.vector)
 
         # ---- V [128, nt, G*64]: keys on partitions (the PV moving operand), no transpose ----
         vtok = nl.ndarray((P, nt, GD), dtype=v.dtype, buffer=nl.sbuf)
@@ -288,12 +337,25 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
             if rt:
                 s_ev = nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum)
                 s_od = nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum)
+                if kacc:
+                    # S = kb (rank-1, overwrite) then += Q K^T (row tiles accumulate). One bias matmul covers all NP
+                    # pairs of a half when they are contiguous (SW == L, NP*L <= 512 moving columns), else per pair.
+                    for e, s_h in ((0, s_ev), (1, s_od)):
+                        if SW == L and NP * L <= KB_FMAX:
+                            dsts = [(s_h[:, :, 0:L].flatten_dims(1, 2), kbt[e * d:e * d + 1, :, :].flatten_dims(1, 2))]
+                        else:
+                            dsts = [(s_h[:, pp, 0:L], kbt[e * d:e * d + 1, pp, :]) for pp in range(NP)]
+                        for s_dst, kb_mv in dsts:
+                            nisa.nc_matmul(dst=s_dst, stationary=ones[e * d:e * d + 1, 0:P], moving=kb_mv,
+                                           tile_position=(e * d, 0), tile_size=(32, P), accumulate=False)
                 for pp in range(NP):
                     c0 = pp * L
                     nisa.nc_matmul(dst=s_ev[:, pp, 0:L], stationary=qt2[0:d, c0 + q0:c0 + q0 + P],
-                                   moving=kt2[0:d, c0:c0 + L], tile_position=(0, 0), tile_size=(d, P))
+                                   moving=kt2[0:d, c0:c0 + L], tile_position=(0, 0), tile_size=(d, P),
+                                   accumulate=kacc)
                     nisa.nc_matmul(dst=s_od[:, pp, 0:L], stationary=qt2[d:P, c0 + q0:c0 + q0 + P],
-                                   moving=kt2[d:P, c0:c0 + L], tile_position=(d, 0), tile_size=(d, P))
+                                   moving=kt2[d:P, c0:c0 + L], tile_position=(d, 0), tile_size=(d, P),
+                                   accumulate=kacc)
 
                 def s_of(hl):
                     return (s_ev if hl % 2 == 0 else s_od)[:, hl // 2, 0:L]
@@ -307,26 +369,48 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False):
                 def s_of(hl):
                     return s_ps[:, hl, 0:L]
 
-            # mask with the per-query bounds (PSUM read fused) + row max
-            sc = nl.ndarray((P, G, L), dtype=nl.float32, buffer=nl.sbuf)
-            rmax = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
-            for hl in range(G):
-                c = bc0 + (hl * nt + t) * 2
-                nisa.range_select(
-                    dst=sc[:, hl, :], on_true_tile=s_of(hl),
-                    comp_op0=nl.greater_equal, comp_op1=nl.less,
-                    bound0=bt[:, c:c + 1], bound1=bt[:, c + 1:c + 2],
-                    reduce_op=nl.maximum, reduce_res=rmax[:, hl:hl + 1], reduce_cmd=nisa.reduce_cmd.reset_reduce,
-                    range_start=0, on_false_value=_FP32_MIN,
-                )
-            nmax = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=nmax[...], data=rmax[...], op0=nl.multiply, operand0=-1.0)
+            if kbm:
+                # S is already masked: negated row max straight from PSUM, one tensor_reduce per S tile
+                nmax = nl.ndarray((P, 2, NP), dtype=nl.float32, buffer=nl.sbuf) if rt else \
+                    nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
+                if rt:
+                    nisa.tensor_reduce(dst=nmax[:, 0, :], op=nl.maximum, data=s_ev[:, :, 0:L], axis=2, negate=True)
+                    nisa.tensor_reduce(dst=nmax[:, 1, :], op=nl.maximum, data=s_od[:, :, 0:L], axis=2, negate=True)
+                else:
+                    nisa.tensor_reduce(dst=nmax[...], op=nl.maximum, data=s_ps[:, :, 0:L], axis=2, negate=True)
+
+                def nb_of(hl):
+                    return nmax[:, hl % 2, hl // 2:hl // 2 + 1] if rt else nmax[:, hl:hl + 1]
+
+                def sx_of(hl):
+                    return s_of(hl)
+            else:
+                # mask with the per-query bounds (PSUM read fused) + row max
+                sc = nl.ndarray((P, G, L), dtype=nl.float32, buffer=nl.sbuf)
+                rmax = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
+                for hl in range(G):
+                    c = bc0 + (hl * nt + t) * 2
+                    nisa.range_select(
+                        dst=sc[:, hl, :], on_true_tile=s_of(hl),
+                        comp_op0=nl.greater_equal, comp_op1=nl.less,
+                        bound0=bt[:, c:c + 1], bound1=bt[:, c + 1:c + 2],
+                        reduce_op=nl.maximum, reduce_res=rmax[:, hl:hl + 1],
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce, range_start=0, on_false_value=_FP32_MIN,
+                    )
+                nmax = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=nmax[...], data=rmax[...], op0=nl.multiply, operand0=-1.0)
+
+                def nb_of(hl):
+                    return nmax[:, hl:hl + 1]
+
+                def sx_of(hl):
+                    return sc[:, hl, :]
 
             # P = exp(S - max) in bf16, fp32 row sums fused
             p_sb = nl.ndarray((P, G, L), dtype=v.dtype, buffer=nl.sbuf)
             rsum = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
             for hl in range(G):
-                nisa.activation(dst=p_sb[:, hl, :], op=nl.exp, data=sc[:, hl, :], bias=nmax[:, hl:hl + 1],
+                nisa.activation(dst=p_sb[:, hl, :], op=nl.exp, data=sx_of(hl), bias=nb_of(hl),
                                 reduce_op=nl.add, reduce_res=rsum[:, hl:hl + 1],
                                 reduce_cmd=nisa.reduce_cmd.reset_reduce)
 
@@ -375,6 +459,35 @@ def attn_ttr_kernel(cos, sin, qkv, bnd):
     """Rotary embedding fused: cos / sin [n or 1, L, 64] fp32; qkv [n, L, 3*H*64] bf16 raw projection (not rotated,
     not scaled); bnd as attn_tt_kernel. Returns o [n*L, H*64] bf16 token-major."""
     return _body(cos, sin, qkv, bnd, rope=True)
+
+
+@_jit
+def attn_tt_kbp_kernel(q, k, v, kb):
+    """attn_tt_kernel with key-bias masking, per-head K = 65 QK^T ("kb_pertile"); kb [n, L] bf16 (key_bias)."""
+    return _body(q, k, v, kb, mask="kb_pertile")
+
+
+@_jit
+def attn_tt_kba_kernel(q, k, v, kb):
+    """attn_tt_kernel with key-bias masking, row-tiled QK^T + rank-1 bias accumulate ("kb_accum"); kb [n, L] bf16."""
+    return _body(q, k, v, kb, mask="kb_accum")
+
+
+@_jit
+def attn_ttr_kbp_kernel(cos, sin, qkv, kb):
+    """attn_ttr_kernel (global layers) with key-bias masking, "kb_pertile"; kb [n, L] bf16."""
+    return _body(cos, sin, qkv, kb, rope=True, mask="kb_pertile")
+
+
+@_jit
+def attn_ttr_kba_kernel(cos, sin, qkv, kb):
+    """attn_ttr_kernel (global layers) with key-bias masking, "kb_accum"; kb [n, L] bf16."""
+    return _body(cos, sin, qkv, kb, rope=True, mask="kb_accum")
+
+
+KERNELS = {("tt", "bounds"): attn_tt_kernel, ("ttr", "bounds"): attn_ttr_kernel,
+           ("tt", "kb_pertile"): attn_tt_kbp_kernel, ("tt", "kb_accum"): attn_tt_kba_kernel,
+           ("ttr", "kb_pertile"): attn_ttr_kbp_kernel, ("ttr", "kb_accum"): attn_ttr_kba_kernel}
 
 
 # ------------------------------------------------------------------------------------------------ host helpers
@@ -445,6 +558,19 @@ def sliding_bounds(attention_mask, n_heads, radius):
     return pack_row_bounds(*row_bounds(attention_mask, radius), n_heads)
 
 
+def key_bias(key_valid, dtype=None):
+    """Key-padding mask key_valid [B, L] (bool or 0/1) -> additive key bias kb [B, L]: 0.0 for real keys, KB_NEG for
+    padding keys (exact in bf16). A row without any real key keeps key 0 (the [0, 1) rule of row_bounds). Any key
+    pattern is exact (no contiguity needed). Tensor ops only (fullgraph-compilable); dtype default bfloat16."""
+    import torch
+    kv = key_valid.bool()
+    first = torch.arange(kv.shape[-1], device=kv.device)[None, :] == 0
+    kv = kv | (first & ~kv.any(-1, keepdim=True))
+    kb = torch.where(kv, torch.zeros((), dtype=torch.float32, device=kv.device),
+                     torch.full((), KB_NEG, dtype=torch.float32, device=kv.device))
+    return kb.to(torch.bfloat16 if dtype is None else dtype)
+
+
 def supported(n_heads, head_dim, seq_len):
     """Whether the kernel handles this attention shape."""
     return head_dim == D and n_heads in HEAD_COUNTS and seq_len in SEQ_LENS
@@ -488,22 +614,49 @@ def attn_ref(q, k, v, lo, hi, n_heads):
     return o.transpose(1, 2).reshape(n, L, n_heads * hd).to(v.dtype)
 
 
+def attn_ref_kb(q, k, v, kb, n_heads):
+    """Torch reference of the key-bias variants: as attn_ref with s += kb[r, j] ([n, L], key_bias) instead of bounds."""
+    import torch
+    n, L = q.shape[0], q.shape[1]
+    hd = q.shape[-1] // n_heads
+
+    def hm(x):
+        return x.reshape(n, L, n_heads, hd).transpose(1, 2).float()
+
+    s = torch.matmul(hm(q), hm(k).transpose(-1, -2)) + kb.float()[:, None, None, :]
+    o = torch.matmul(torch.softmax(s, -1), hm(v))
+    return o.transpose(1, 2).reshape(n, L, n_heads * hd).to(v.dtype)
+
+
 # ------------------------------------------------------------------------------------------------ torch ops
 _OPS = {}
 
 
+def mask_mode():
+    """The masking variant selected by INFINITY_NEURON_ATTN_MASK: "kb_accum" (default), "bounds" or "kb_pertile".
+    On trn2, kb_accum was never slower than bounds (1.08-1.10x at 128-token rows, 1.00-1.03x at 512)."""
+    mode = os.environ.get("INFINITY_NEURON_ATTN_MASK", "kb_accum").strip() or "kb_accum"
+    if mode not in MASK_MODES:
+        raise ValueError("INFINITY_NEURON_ATTN_MASK must be one of %s, got %r" % (MASK_MODES, mode))
+    return mode
+
+
+_OP_SUFFIX = {"bounds": "", "kb_pertile": "_kbp", "kb_accum": "_kba"}
+
+
 def register_ops():
-    """Register the kernels as torch custom ops (``infinity_neuron::attn_tt`` / ``infinity_neuron::attn_ttr``).
-    Needs nki and torch-neuronx; idempotent. Call it before tracing (not inside a compiled region)."""
+    """Register the kernels as torch custom ops: ``infinity_neuron::attn_tt`` / ``attn_ttr`` (bounds) and
+    ``attn_tt_kbp`` / ``attn_ttr_kbp`` / ``attn_tt_kba`` / ``attn_ttr_kba`` (key-bias variants); keys of the returned
+    dict are "tt", "ttr", "tt_kbp", ... Needs nki and torch-neuronx; idempotent. Call it before tracing (not inside a
+    compiled region)."""
     if _OPS:
         return _OPS
     import torch
     from torch_neuronx import nki_op
     from torch_neuronx.nki_hop import wrap_nki
 
-    fwd_tt = wrap_nki(attn_tt_kernel)
-    fwd_ttr = wrap_nki(attn_ttr_kernel)
-    if fwd_tt is None or fwd_ttr is None:
+    wrapped = {key: wrap_nki(kernel) for key, kernel in KERNELS.items()}
+    if any(w is None for w in wrapped.values()):
         raise ImportError("torch_neuronx.nki_hop.wrap_nki is unavailable")
 
     def grid(bh):
@@ -511,18 +664,25 @@ def register_ops():
         return (lnc,) if (lnc > 1 and bh % lnc == 0) else ()
 
     # nki_op infers the op schema from real annotations: this module must not use `from __future__ import annotations`
-    @nki_op("infinity_neuron::attn_tt", mutates_args={})
-    def attn_tt_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bnd: torch.Tensor) -> torch.Tensor:
-        """q, k [n, L, H*64] bf16 (q pre-scaled); v [n, L, H*64] or qkv [n, L, 3*H*64]; bnd fp32. -> [n*L, H*64]."""
-        return fwd_tt[grid(q.shape[0] * (q.shape[-1] // D))](q, k, v, bnd)
+    def make_tt(fwd, name):
+        @nki_op("infinity_neuron::" + name, mutates_args={})
+        def attn_tt_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bnd: torch.Tensor) -> torch.Tensor:
+            """q, k [n, L, H*64] bf16 (q pre-scaled); v [n, L, H*64] or qkv [n, L, 3*H*64]; bnd fp32 bounds or kb
+            [n, L] bf16. -> [n*L, H*64]."""
+            return fwd[grid(q.shape[0] * (q.shape[-1] // D))](q, k, v, bnd)
+        return attn_tt_op
 
-    @nki_op("infinity_neuron::attn_ttr", mutates_args={})
-    def attn_ttr_op(cos: torch.Tensor, sin: torch.Tensor, qkv: torch.Tensor, bnd: torch.Tensor) -> torch.Tensor:
-        """cos / sin [n or 1, L, 64] fp32; qkv [n, L, 3*H*64] bf16 raw projection; bnd fp32. -> [n*L, H*64]."""
-        return fwd_ttr[grid(qkv.shape[0] * (qkv.shape[-1] // (3 * D)))](cos, sin, qkv, bnd)
+    def make_ttr(fwd, name):
+        @nki_op("infinity_neuron::" + name, mutates_args={})
+        def attn_ttr_op(cos: torch.Tensor, sin: torch.Tensor, qkv: torch.Tensor, bnd: torch.Tensor) -> torch.Tensor:
+            """cos / sin [n or 1, L, 64] fp32; qkv [n, L, 3*H*64] bf16 raw projection; bnd fp32 bounds or kb
+            [n, L] bf16. -> [n*L, H*64]."""
+            return fwd[grid(qkv.shape[0] * (qkv.shape[-1] // (3 * D)))](cos, sin, qkv, bnd)
+        return attn_ttr_op
 
-    _OPS["tt"] = attn_tt_op
-    _OPS["ttr"] = attn_ttr_op
+    for (kind, mode), fwd in wrapped.items():
+        name = "attn_" + kind + _OP_SUFFIX[mode]
+        _OPS[kind + _OP_SUFFIX[mode]] = (make_tt if kind == "tt" else make_ttr)(fwd, name)
     return _OPS
 
 
@@ -556,6 +716,34 @@ def attn_ttr(qkv, cos, sin, lo, hi, n_heads):
     shared = cos.shape[0] == 1
     parts = [op(cos if shared else cos[s:e], sin if shared else sin[s:e], qkv[s:e],
                 pack_row_bounds(lo[s:e], hi[s:e], n_heads))
+             for s, e in _row_chunks(n, L, n_heads)]
+    o = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
+    return o.reshape(n, L, -1)
+
+
+def attn_tt_kb(q, k, v, kb, n_heads, mode="kb_accum"):
+    """attn_tt with key-bias masking (global / key-padding attention). kb [n, L] (key_bias; cast to v's dtype);
+    mode "kb_pertile" or "kb_accum". Returns [n, L, H*64] bf16."""
+    import torch
+    op = register_ops()["tt" + _OP_SUFFIX[mode]]
+    n, L = q.shape[0], q.shape[1]
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    kb = kb.to(v.dtype).contiguous()
+    parts = [op(q[s:e], k[s:e], v[s:e], kb[s:e]) for s, e in _row_chunks(n, L, n_heads)]
+    o = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
+    return o.reshape(n, L, -1)
+
+
+def attn_ttr_kb(qkv, cos, sin, kb, n_heads, mode="kb_accum"):
+    """attn_ttr with key-bias masking (ModernBERT global layers). kb [n, L] (key_bias). Returns [n, L, H*64] bf16."""
+    import torch
+    op = register_ops()["ttr" + _OP_SUFFIX[mode]]
+    n, L = qkv.shape[0], qkv.shape[1]
+    qkv = qkv.contiguous()
+    cos, sin = cos.float().contiguous(), sin.float().contiguous()
+    kb = kb.to(qkv.dtype).contiguous()
+    shared = cos.shape[0] == 1
+    parts = [op(cos if shared else cos[s:e], sin if shared else sin[s:e], qkv[s:e], kb[s:e])
              for s, e in _row_chunks(n, L, n_heads)]
     o = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
     return o.reshape(n, L, -1)

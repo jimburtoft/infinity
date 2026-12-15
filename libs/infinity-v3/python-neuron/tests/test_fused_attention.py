@@ -68,10 +68,10 @@ def output(model, ids, mask):
 
 @needs_torch
 class FusedAttentionCpuTest(unittest.TestCase):
-    def compare(self, model, lengths, L, left=False, pad_id=0):
+    def compare(self, model, lengths, L, left=False, pad_id=0, mask_mode="bounds"):
         ids, mask = batch(lengths, L, pad_id=pad_id, left=left)
         ref = output(model, ids, mask)
-        self.assertTrue(fa.patch_model(model, model.config.model_type, reference=True))
+        self.assertTrue(fa.patch_model(model, model.config.model_type, reference=True, mask_mode=mask_mode))
         try:
             got = output(model, ids, mask)
         finally:
@@ -116,9 +116,55 @@ class FusedAttentionCpuTest(unittest.TestCase):
         fa.unpatch_model(model)
         torch.testing.assert_close(got[mask.bool()], ref[mask.bool()], rtol=RTOL, atol=ATOL)
 
+    def test_key_bias_modes_match(self):
+        # the kb reference path (global layers) and bounds (ModernBERT sliding layers) in the same model
+        for mode in ("kb_pertile", "kb_accum"):
+            self.compare(tiny("bert"), [40, 17, 64], 64, mask_mode=mode)
+            self.compare(tiny("xlm-roberta"), [50, 9, 33], 50, pad_id=1, mask_mode=mode)
+            self.compare(tiny("bert", attn_implementation="sdpa"), [40, 17], 48, mask_mode=mode)
+            self.compare(tiny("modernbert"), [100, 37, 128], 128, mask_mode=mode)
+            self.compare(tiny("modernbert"), [80, 20], 96, left=True, mask_mode=mode)
+
+    def test_mask_mode_env(self):
+        import os
+        model = tiny("bert")
+        saved = os.environ.get("INFINITY_NEURON_ATTN_MASK")
+        try:
+            os.environ["INFINITY_NEURON_ATTN_MASK"] = "kb_accum"
+            fa.patch_model(model, "bert", reference=True)
+            self.assertEqual({getattr(m, fa.MASK_ATTR) for m in model.modules() if hasattr(m, fa.PATCHED_ATTR)},
+                             {"kb_accum"})
+            fa.unpatch_model(model)
+            self.assertFalse(any(hasattr(m, fa.MASK_ATTR) for m in model.modules()))
+            os.environ["INFINITY_NEURON_ATTN_MASK"] = "nope"
+            with self.assertRaises(ValueError):
+                fa.patch_model(model, "bert", reference=True)
+        finally:
+            fa.unpatch_model(model)
+            if saved is None:
+                os.environ.pop("INFINITY_NEURON_ATTN_MASK", None)
+            else:
+                os.environ["INFINITY_NEURON_ATTN_MASK"] = saved
+
+    def test_key_bias_conversion(self):
+        valid = torch.tensor([[1, 1, 1, 0, 0, 0], [0, 0, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0], [1, 0, 1, 0, 1, 1]],
+                             dtype=torch.bool)
+        kb = fa.key_bias(valid)
+        self.assertEqual(kb.dtype, torch.bfloat16)
+        n = K.KB_NEG
+        self.assertEqual(kb.float().tolist(), [[0, 0, 0, n, n, n], [n, n, 0, 0, 0, 0], [0, n, n, n, n, n],
+                                               [0, n, 0, n, 0, 0]])
+        self.assertEqual(float(torch.tensor(K.KB_NEG).to(torch.bfloat16)), K.KB_NEG)   # exact in bf16
+        self.assertTrue(torch.equal(fa.key_bias(valid, torch.float32), kb.float()))
+        # same attention as the bounds reference on real queries of contiguous rows
+        torch.manual_seed(0)
+        q, k, v = (torch.randn(2, 6, 128) for _ in range(3))
+        lo, hi = K.row_bounds(valid[:2])
+        torch.testing.assert_close(K.attn_ref_kb(q, k, v, kb[:2], 2), K.attn_ref(q, k, v, lo, hi, 2))
+
     def test_reference_path_is_exercised(self):
         model = tiny("bert")
-        fa.patch_model(model, "bert", reference=True)
+        fa.patch_model(model, "bert", reference=True, mask_mode="bounds")  # the bounds reference goes through attn_ref
         calls = []
         original = K.attn_ref
 
@@ -251,6 +297,11 @@ def _stub_ops():
     if _STUBS:
         return _STUBS
 
+    def heads_kb(q, k, v, kb):
+        n, L, HD = q.shape
+        assert tuple(kb.shape) == (n, L) and kb.dtype == v.dtype, (kb.shape, kb.dtype)
+        return K.attn_ref_kb(q, k, v, kb, HD // 64).reshape(n * L, HD)
+
     def heads(q, k, v, bnd):
         n, L, HD = q.shape
         H = HD // 64
@@ -279,6 +330,31 @@ def _stub_ops():
         return qkv.new_empty((qkv.shape[0] * qkv.shape[1], qkv.shape[2] // 3))
 
     _STUBS.update(tt=attn_tt, ttr=attn_ttr)
+
+    for suffix in ("_kbp", "_kba"):
+        def make(suffix):
+            @torch.library.custom_op("infinity_test::attn_tt" + suffix, mutates_args=())
+            def tt_kb(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kb: torch.Tensor) -> torch.Tensor:
+                return heads_kb(q, k, v[..., v.shape[-1] - q.shape[-1]:], kb)
+
+            @tt_kb.register_fake
+            def _(q, k, v, kb):
+                return q.new_empty((q.shape[0] * q.shape[1], q.shape[2]))
+
+            @torch.library.custom_op("infinity_test::attn_ttr" + suffix, mutates_args=())
+            def ttr_kb(cos: torch.Tensor, sin: torch.Tensor, qkv: torch.Tensor, kb: torch.Tensor) -> torch.Tensor:
+                n, L, W = qkv.shape
+                H = W // 192
+                q, k = K.rope_ref(qkv, cos.expand(n, L, 64), sin.expand(n, L, 64), H)
+                return heads_kb(q, k, qkv[..., 2 * H * 64:], kb)
+
+            @ttr_kb.register_fake
+            def _(cos, sin, qkv, kb):
+                return qkv.new_empty((qkv.shape[0] * qkv.shape[1], qkv.shape[2] // 3))
+
+            _STUBS["tt" + suffix] = tt_kb
+            _STUBS["ttr" + suffix] = ttr_kb
+        make(suffix)
     return _STUBS
 
 
@@ -318,7 +394,26 @@ class KernelPathCpuTest(unittest.TestCase):
         torch.testing.assert_close(K.attn_ttr(qkv, cos, sin, lo, hi, H), want)
         torch.testing.assert_close(K.attn_ttr(qkv, cos.expand(n, L, 64), sin.expand(n, L, 64), lo, hi, H), want)
 
-    def _patched(self, model):
+    def test_kb_wrappers_match_reference(self):
+        torch.manual_seed(0)
+        H, L, n = 12, 256, 3
+        mask = torch.zeros((n, L), dtype=torch.long)
+        for r, length in enumerate((256, 100, 7)):
+            mask[r, :length] = 1
+        q = torch.randn(n, L, H * 64) * 0.125
+        k, v = torch.randn(n, L, H * 64), torch.randn(n, L, H * 64)
+        lo, hi = K.row_bounds(mask)
+        kb = K.key_bias(mask, torch.float32)
+        K.MAX_TILES = 2 * H * (L // 128)
+        for mode in ("kb_pertile", "kb_accum"):
+            torch.testing.assert_close(K.attn_tt_kb(q, k, v, kb, H, mode), K.attn_ref(q, k, v, lo, hi, H))
+            qkv = torch.randn(n, L, 3 * H * 64)
+            cos, sin = torch.randn(1, L, 64), torch.randn(1, L, 64)
+            qr, kr = K.rope_ref(qkv, cos, sin, H)
+            want = K.attn_ref(qr, kr, qkv[..., 2 * H * 64:], lo, hi, H)
+            torch.testing.assert_close(K.attn_ttr_kb(qkv, cos, sin, kb, H, mode), want)
+
+    def _patched(self, model, mode="bounds"):
         fa._kernel_ok = lambda module, hidden, n_heads, head_dim, mask, reference: (
             not module.training and K.supported(n_heads, head_dim, hidden.shape[1]))
         attn_types = (transformers.models.bert.modeling_bert.BertSelfAttention,
@@ -327,14 +422,15 @@ class KernelPathCpuTest(unittest.TestCase):
             if isinstance(m, attn_types):
                 m._infinity_original_forward = m.forward
                 setattr(m, fa.PATCHED_ATTR, "kernel")
+                setattr(m, fa.MASK_ATTR, mode)
                 fwd = fa._modernbert_forward if hasattr(m, "Wqkv") else fa._bert_forward
                 m.forward = fwd.__get__(m)
         return model
 
-    def _check(self, model, lengths, L):
+    def _check(self, model, lengths, L, mode="bounds"):
         ids, mask = batch(lengths, L, vocab=50)
         ref = output(model, ids, mask)
-        self._patched(model)
+        self._patched(model, mode)
         got = output(model, ids, mask)
         compiled = torch.compile(lambda i, m: output(model, i, m), backend="eager", fullgraph=True)(ids, mask)
         fa.unpatch_model(model)
@@ -345,13 +441,22 @@ class KernelPathCpuTest(unittest.TestCase):
     def test_bert_kernel_path(self):
         self._check(_bert_12x64(torch.float32), [128, 60], 128)
 
+    def test_kb_kernel_paths(self):
+        for mode in ("kb_pertile", "kb_accum"):
+            self._check(_bert_12x64(torch.float32), [128, 60], 128, mode)
+            self._check(_modernbert_12x64(), [256, 200, 90], 256, mode)
+
     def test_modernbert_kernel_path(self):
-        torch.manual_seed(0)
-        config = transformers.ModernBertConfig(hidden_size=768, num_attention_heads=12, intermediate_size=64,
-                                               vocab_size=50, num_hidden_layers=2, global_attn_every_n_layers=2,
-                                               local_attention=128, max_position_embeddings=512, pad_token_id=0,
-                                               attn_implementation="eager")
-        self._check(transformers.ModernBertModel(config).eval(), [256, 200, 90], 256)
+        self._check(_modernbert_12x64(), [256, 200, 90], 256)
+
+
+def _modernbert_12x64():
+    torch.manual_seed(0)
+    config = transformers.ModernBertConfig(hidden_size=768, num_attention_heads=12, intermediate_size=64,
+                                           vocab_size=50, num_hidden_layers=2, global_attn_every_n_layers=2,
+                                           local_attention=128, max_position_embeddings=512, pad_token_id=0,
+                                           attn_implementation="eager")
+    return transformers.ModernBertModel(config).eval()
 
 
 def _bert_12x64(dtype):

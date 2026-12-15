@@ -24,6 +24,10 @@ class Response:
 
 class PlacementTest(unittest.TestCase):
     def setUp(self):
+        env = mock.patch.dict(os.environ)  # run as the router: no pinned cores from the test environment
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("NEURON_RT_VISIBLE_CORES", None)
         patcher = mock.patch.object(plugin, "_neuron_ls", return_value=DEVICES)
         patcher.start()
         self.addCleanup(patcher.stop)

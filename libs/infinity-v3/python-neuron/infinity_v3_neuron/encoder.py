@@ -24,6 +24,8 @@ Config keys (``--python-config``, all optional):
     fused_attention  run self-attention through the fused NKI kernel (BERT / RoBERTa / XLM-RoBERTa / ModernBERT,
                      12 or 16 heads of 64, bfloat16, sequence buckets 128 / 256 / 384 / 512; other shapes keep the
                      transformers attention). Default true
+    fused_layernorm  BERT / RoBERTa / XLM-RoBERTa post-LayerNorms (attention and MLP output) as one fused residual +
+                     LayerNorm NKI kernel (fp32 statistics). Default true
     compile          false: run eagerly on ``device`` (default "cpu"), for tests without a Neuron device
 
 Set INFINITY_NEURON_TIMING=1 to print host / device time every 100 batches.
@@ -261,6 +263,12 @@ class EncoderExecutor:
             print("infinity-v3-neuron encoder: fused attention on %d modules%s"
                   % (len(self.fused_attention), (" (%s ... %s)" % (self.fused_attention[0], self.fused_attention[-1]))
                      if self.fused_attention else " (no supported attention module; using transformers attention)"),
+                  file=sys.stderr, flush=True)
+        self.fused_layernorm = 0
+        if self.compile and config.get("fused_layernorm", True):
+            from .fused_layernorm import patch_layernorm
+            self.fused_layernorm = patch_layernorm(self.model)
+            print("infinity-v3-neuron encoder: fused residual + LayerNorm on %d modules" % self.fused_layernorm,
                   file=sys.stderr, flush=True)
         mc = self.model.config
         self.width = int(mc.num_labels) if model_type == "classifier" else int(mc.hidden_size)

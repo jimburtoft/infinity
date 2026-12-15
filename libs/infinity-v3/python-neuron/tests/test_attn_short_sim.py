@@ -9,6 +9,9 @@ Cases: H in {12, 16} heads x L in {128, 512} tokens, rows with different amounts
   * attn_ttr_kernel (fused rotary embedding) with sliding-window bounds (radius 64) and global bounds, per-row
     [n, L, 64] and shared [1, L, 64] tables; also checks the output is bitwise equal to attn_tt_kernel fed the
     reference-rotated q / k (the in-kernel rotary embedding is exact).
+  * key-bias masking (attn_tt_kbp / attn_tt_kba / attn_ttr_kbp / attn_ttr_kba: kb [n, L] in the QK^T contraction)
+    vs the reference and bitwise vs the bounds kernels, H in {12, 16} x L in {128, 384, 512}, varied padding, and a
+    row with no real key.
 Errors are measured on real (non-padding) query rows.
 
     NEURON_PLATFORM_TARGET_OVERRIDE=trn2 python -m unittest tests.test_attn_short_sim -v
@@ -168,6 +171,81 @@ class AttnShortSimTest(unittest.TestCase):
                     out = self.check(name, nki.simulate(A.attn_ttr_kernel)(c, s, qkv, bnd), ref, lengths, L)
                     via_tt = np.asarray(nki.simulate(A.attn_tt_kernel)(q, k, qkv, bnd)).astype(np.float32)
                     self.assertTrue(np.array_equal(out, via_tt), name + ": in-kernel rotary is not exact")
+
+    # ---------------------------------------------------------------- key-bias masking (kb_pertile / kb_accum)
+    def test_tt_key_bias(self):
+        """attn_tt_kbp / attn_tt_kba (mask in the QK^T contraction) vs the fp32 reference, and bitwise equal to the
+        bounds kernel on real query rows (the bias lands before the fp32 max / exp, so S is identical)."""
+        bf = ml_dtypes.bfloat16
+        rng = np.random.default_rng(2)
+        for H, L, lengths in KB_CASES:
+            n, HD = len(lengths), H * D
+            q = (rng.standard_normal((n, L, HD)) * 1.5 * A.QSCALE).astype(bf)
+            k = (rng.standard_normal((n, L, HD)) * 1.5).astype(bf)
+            v = rng.standard_normal((n, L, HD)).astype(bf)
+            lo, hi = bounds(lengths, L)
+            ref = reference(q, k, v, lo, hi, H)
+            kb = key_bias_np(lengths, L)
+            base = np.asarray(nki.simulate(A.attn_tt_kernel)(q, k, v, kernel_bounds(lo, hi, H))).astype(np.float32)
+            real = np.concatenate([np.arange(L) < m for m in lengths])
+            for mode, kern in (("kb_pertile", A.attn_tt_kbp_kernel), ("kb_accum", A.attn_tt_kba_kernel)):
+                name = "tt %s H=%d L=%d len=%s" % (mode, H, L, lengths)
+                out = self.check(name, nki.simulate(kern)(q, k, v, kb), ref, lengths, L)
+                self.assertTrue(np.array_equal(out[real], base[real]), name + ": differs from the bounds kernel")
+
+    def test_ttr_key_bias_global(self):
+        """attn_ttr_kbp / attn_ttr_kba (ModernBERT global layers) vs the reference and the bounds kernel."""
+        bf = ml_dtypes.bfloat16
+        rng = np.random.default_rng(3)
+        for H, L, lengths in KB_CASES:
+            n, HD = len(lengths), H * D
+            qkv = rng.standard_normal((n, L, 3 * HD)).astype(np.float32)
+            qkv[:, :, :2 * HD] *= 1.5
+            qkv = qkv.astype(bf)
+            lo, hi = bounds(lengths, L)
+            kb = key_bias_np(lengths, L)
+            c, s = rope_tables(n, L, 160000.0, shared=True)
+            q, k = rope_np(qkv, np.broadcast_to(c, (n, L, D)), np.broadcast_to(s, (n, L, D)), H)
+            ref = reference(q, k, qkv[:, :, 2 * HD:], lo, hi, H)
+            base = np.asarray(nki.simulate(A.attn_ttr_kernel)(c, s, qkv, kernel_bounds(lo, hi, H))).astype(np.float32)
+            real = np.concatenate([np.arange(L) < m for m in lengths])
+            for mode, kern in (("kb_pertile", A.attn_ttr_kbp_kernel), ("kb_accum", A.attn_ttr_kba_kernel)):
+                name = "ttr %s H=%d L=%d len=%s" % (mode, H, L, lengths)
+                out = self.check(name, nki.simulate(kern)(c, s, qkv, kb), ref, lengths, L)
+                self.assertTrue(np.array_equal(out[real], base[real]), name + ": differs from the bounds kernel")
+
+    def test_key_bias_empty_row(self):
+        """A row with no real key (key_bias keeps key 0) gives finite output equal to attending to key 0 only."""
+        bf = ml_dtypes.bfloat16
+        rng = np.random.default_rng(4)
+        H, L = 12, 128
+        q = (rng.standard_normal((2, L, H * D)) * A.QSCALE).astype(bf)
+        k = rng.standard_normal((2, L, H * D)).astype(bf)
+        v = rng.standard_normal((2, L, H * D)).astype(bf)
+        kb = key_bias_np([0, 50], L)
+        self.assertEqual(float(kb[0, 0]), 0.0)
+        ref = reference(q, k, v, *bounds([1, 50], L), H)
+        for mode, kern in (("kb_pertile", A.attn_tt_kbp_kernel), ("kb_accum", A.attn_tt_kba_kernel)):
+            self.check("tt %s empty row" % mode, nki.simulate(kern)(q, k, v, kb), ref, [L, 50], L)
+
+
+def key_bias_np(lengths, L):
+    """numpy mirror of attn_short.key_bias for right-padded rows: kb [n, L] bf16, 0 for keys < len, KB_NEG after;
+    a length-0 row keeps key 0."""
+    kb = np.full((len(lengths), L), A.KB_NEG, np.float32)
+    for r, length in enumerate(lengths):
+        kb[r, :max(length, 1)] = 0.0
+    return kb.astype(ml_dtypes.bfloat16)
+
+
+# key-bias cases: H = 12 and 16, L = 128 / 384 / 512, rows with varied right padding (incl. a 1-token row)
+KB_CASES = [
+    (12, 128, [128, 70, 1]),
+    (16, 128, [100, 128]),
+    (12, 384, [384, 200]),
+    (12, 512, [512, 300, 37]),
+    (16, 512, [450]),
+]
 
 
 if __name__ == "__main__":
