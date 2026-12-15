@@ -93,6 +93,8 @@ the largest batch bucket compiled for that length; each chunk is padded to the n
 | `allow_any_arch` | `false` | Accept a native transformers `model_type` outside the allowlist |
 | `fused_attention` | `true` | Run self-attention through the fused NKI kernel (`infinity_v3_neuron.fused_attention`): BERT / RoBERTa / XLM-RoBERTa / ModernBERT with 12 or 16 heads of 64, `bfloat16`, sequence buckets 128 / 256 / 384 / 512 (other shapes keep the transformers attention) |
 | `fused_layernorm` | `true` | BERT / RoBERTa / XLM-RoBERTa: the two post-LayerNorms per layer (`LayerNorm(dense(h) + input)`) run the residual add and LayerNorm as one NKI kernel with fp32 statistics |
+| `fused_block` | `true` | BERT / RoBERTa / XLM-RoBERTa: the whole attention block (q / k / v projections, key-padding masked attention, output projection, residual, LayerNorm) as one NKI kernel (`infinity_v3_neuron.fused_block`): head dim 64, hidden % 128 == 0, `bfloat16`, sequence buckets 128 / 256 / 384 / 512. Supersedes `fused_attention` and the attention-output `res_ln` where it runs |
+| `fused_mlp` | `true` | BERT / RoBERTa / XLM-RoBERTa: the MLP (intermediate dense + exact or tanh GELU + output dense + residual + LayerNorm) as one NKI kernel (`infinity_v3_neuron.fused_mlp`), rows % 128 == 0, `bfloat16`. Supersedes the MLP-output `res_ln` where it runs |
 | `compile` | `true` | `false` runs eagerly on CPU (tests only) |
 
 Limits:

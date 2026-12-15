@@ -26,6 +26,13 @@ Config keys (``--python-config``, all optional):
                      transformers attention). Default true
     fused_layernorm  BERT / RoBERTa / XLM-RoBERTa post-LayerNorms (attention and MLP output) as one fused residual +
                      LayerNorm NKI kernel (fp32 statistics). Default true
+    fused_block      BERT / RoBERTa / XLM-RoBERTa attention block (q / k / v projections + attention + output projection
+                     + residual + LayerNorm) as one NKI kernel (head dim 64, hidden % 128 == 0, bfloat16, sequence
+                     buckets 128 / 256 / 384 / 512; other shapes keep the per-op path). Where it runs it supersedes
+                     fused_attention and the attention-output res_ln of that layer. Default true
+    fused_mlp        BERT / RoBERTa / XLM-RoBERTa MLP (intermediate dense + GELU + output dense + residual + LayerNorm)
+                     as one NKI kernel (exact or tanh GELU, hidden / intermediate % 128 == 0, bfloat16). Supersedes the
+                     MLP-output res_ln of that layer. Default true
     compile          false: run eagerly on ``device`` (default "cpu"), for tests without a Neuron device
 
 Set INFINITY_NEURON_TIMING=1 to print host / device time every 100 batches.
@@ -269,6 +276,20 @@ class EncoderExecutor:
             from .fused_layernorm import patch_layernorm
             self.fused_layernorm = patch_layernorm(self.model)
             print("infinity-v3-neuron encoder: fused residual + LayerNorm on %d modules" % self.fused_layernorm,
+                  file=sys.stderr, flush=True)
+        # applied after fused_attention / fused_layernorm: the block replaces the attention half (self-attention +
+        # its output LayerNorm), the MLP patch replaces intermediate + output of each layer it supports
+        self.fused_block = 0
+        if self.compile and config.get("fused_block", True):
+            from .fused_block import patch_block
+            self.fused_block = patch_block(self.model)
+            print("infinity-v3-neuron encoder: fused attention block on %d modules" % self.fused_block,
+                  file=sys.stderr, flush=True)
+        self.fused_mlp = 0
+        if self.compile and config.get("fused_mlp", True):
+            from .fused_mlp import patch_mlp
+            self.fused_mlp = patch_mlp(self.model)
+            print("infinity-v3-neuron encoder: fused MLP + residual + LayerNorm on %d layers" % self.fused_mlp,
                   file=sys.stderr, flush=True)
         mc = self.model.config
         self.width = int(mc.num_labels) if model_type == "classifier" else int(mc.hidden_size)
