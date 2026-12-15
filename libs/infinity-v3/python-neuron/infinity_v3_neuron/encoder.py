@@ -21,6 +21,9 @@ Config keys (``--python-config``, all optional):
     warmup           compile every shape at startup (default true)
     warmup_tokens    also compile the token-embedding variant (default false; it otherwise compiles on first use)
     allow_any_arch   accept a native transformers model_type outside the allowlist (default false)
+    fused_attention  run self-attention through the fused NKI kernel (BERT / RoBERTa / XLM-RoBERTa / ModernBERT,
+                     12 or 16 heads of 64, bfloat16, sequence buckets 128 / 256 / 384 / 512; other shapes keep the
+                     transformers attention). Default true
     compile          false: run eagerly on ``device`` (default "cpu"), for tests without a Neuron device
 
 Set INFINITY_NEURON_TIMING=1 to print host / device time every 100 batches.
@@ -250,6 +253,15 @@ class EncoderExecutor:
         model = loader.from_pretrained(model_path, dtype=getattr(torch, dtype_name), attn_implementation="eager",
                                        trust_remote_code=False)
         self.model = model.eval().to(self.device)
+        self.fused_attention: list[str] = []
+        if self.compile and config.get("fused_attention", True):
+            from .fused_attention import patch_model, patched_modules
+            if patch_model(self.model, str(hf_config.get("model_type"))):
+                self.fused_attention = patched_modules(self.model)
+            print("infinity-v3-neuron encoder: fused attention on %d modules%s"
+                  % (len(self.fused_attention), (" (%s ... %s)" % (self.fused_attention[0], self.fused_attention[-1]))
+                     if self.fused_attention else " (no supported attention module; using transformers attention)"),
+                  file=sys.stderr, flush=True)
         mc = self.model.config
         self.width = int(mc.num_labels) if model_type == "classifier" else int(mc.hidden_size)
         self.pad_id = int(mc.pad_token_id) if getattr(mc, "pad_token_id", None) is not None else 0

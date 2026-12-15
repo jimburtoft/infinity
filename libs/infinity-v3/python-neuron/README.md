@@ -91,6 +91,7 @@ the largest batch bucket compiled for that length; each chunk is padded to the n
 | `cc_flags` | `-O1` for ModernBERT, else none | Extra `neuronx-cc` flags for this replica's graphs (appended to `NEURON_CC_FLAGS`) |
 | `warmup_tokens` | `false` | Also compile the token-embedding variant at startup |
 | `allow_any_arch` | `false` | Accept a native transformers `model_type` outside the allowlist |
+| `fused_attention` | `true` | Run self-attention through the fused NKI kernel (`infinity_v3_neuron.fused_attention`): BERT / RoBERTa / XLM-RoBERTa / ModernBERT with 12 or 16 heads of 64, `bfloat16`, sequence buckets 128 / 256 / 384 / 512 (other shapes keep the transformers attention) |
 | `compile` | `true` | `false` runs eagerly on CPU (tests only) |
 
 Limits:
