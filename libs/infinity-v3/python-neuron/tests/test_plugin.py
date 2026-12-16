@@ -35,7 +35,8 @@ class PlacementTest(unittest.TestCase):
     def test_one_replica_per_core_by_default(self):
         groups = plugin.process_groups(json.dumps({"lnc": 1}))
         self.assertEqual(len(groups), 8)
-        self.assertEqual(groups[3]["env"], {"NEURON_RT_VISIBLE_CORES": "3", "NEURON_LOGICAL_NC_CONFIG": "1"})
+        self.assertEqual(groups[3]["env"], {"NEURON_RT_VISIBLE_CORES": "3", "NEURON_LOGICAL_NC_CONFIG": "1",
+                                            "NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION": "0"})
         self.assertEqual(groups[3]["devices"], [0])
 
     def test_lnc2_halves_the_logical_cores(self):

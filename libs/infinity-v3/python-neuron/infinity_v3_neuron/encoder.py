@@ -22,7 +22,7 @@ Config keys (``--python-config``, all optional):
     warmup_tokens    also compile the token-embedding variant (default false; it otherwise compiles on first use)
     allow_any_arch   accept a native transformers model_type outside the allowlist (default false)
     fused_attention  run self-attention through the fused NKI kernel (BERT / RoBERTa / XLM-RoBERTa / ModernBERT,
-                     12 or 16 heads of 64, bfloat16, sequence buckets 128 / 256 / 384 / 512; other shapes keep the
+                     12 or 16 heads of 64 (or of 32 without RoPE), bfloat16, sequence buckets 128 / 256 / 384 / 512; other shapes keep the
                      transformers attention). Default true
     fused_layernorm  BERT / RoBERTa / XLM-RoBERTa post-LayerNorms (attention and MLP output) as one fused residual +
                      LayerNorm NKI kernel (fp32 statistics). Default true
@@ -33,6 +33,11 @@ Config keys (``--python-config``, all optional):
     fused_mlp        BERT / RoBERTa / XLM-RoBERTa MLP (intermediate dense + GELU + output dense + residual + LayerNorm)
                      as one NKI kernel (exact or tanh GELU, hidden / intermediate % 128 == 0, bfloat16). Supersedes the
                      MLP-output res_ln of that layer. Default true
+    fused_mb_block   ModernBERT attention half (pre-LayerNorm + Wqkv + RoPE + global / sliding-window attention + Wo +
+                     residual) as one NKI kernel (fused_modernbert; head dim 64, bfloat16, sequence buckets 128 / 256 /
+                     384 / 512). Supersedes fused_attention on the layers it runs. Default true
+    fused_mb_mlp     ModernBERT MLP half (pre-LayerNorm + gated Wi + exact GELU + Wo + residual) as one NKI kernel
+                     (bfloat16, rows % (128 * LNC) == 0). Default true
     compile          false: run eagerly on ``device`` (default "cpu"), for tests without a Neuron device
 
 Set INFINITY_NEURON_TIMING=1 to print host / device time every 100 batches.
@@ -290,6 +295,15 @@ class EncoderExecutor:
             from .fused_mlp import patch_mlp
             self.fused_mlp = patch_mlp(self.model)
             print("infinity-v3-neuron encoder: fused MLP + residual + LayerNorm on %d layers" % self.fused_mlp,
+                  file=sys.stderr, flush=True)
+        # ModernBERT (pre-LN, no bias): attention half / MLP half of each encoder layer as one NKI kernel each;
+        # where the block runs it supersedes fused_attention on that layer (its attn module is not called)
+        self.fused_mb = (0, 0)
+        if self.compile and (config.get("fused_mb_block", True) or config.get("fused_mb_mlp", True)):
+            from .fused_modernbert import patch_modernbert
+            self.fused_mb = patch_modernbert(self.model, block=bool(config.get("fused_mb_block", True)),
+                                             mlp=bool(config.get("fused_mb_mlp", True)))
+            print("infinity-v3-neuron encoder: fused ModernBERT block on %d layers, MLP on %d layers" % self.fused_mb,
                   file=sys.stderr, flush=True)
         mc = self.model.config
         self.width = int(mc.num_labels) if model_type == "classifier" else int(mc.hidden_size)

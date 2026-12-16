@@ -22,11 +22,11 @@ if torch is not None:
 RTOL = ATOL = 1e-4
 
 
-def tiny(kind, **extra):
-    """Tiny random model with 3 heads x 64 (hidden 192) in fp32 eval mode (eager attention unless overridden:
-    additive float masks; "sdpa" passes boolean masks)."""
+def tiny(kind, hidden=192, heads=3, **extra):
+    """Tiny random model with 3 heads x 64 (hidden 192; ``hidden`` / ``heads`` override, e.g. 128 / 4 for head dim
+    32) in fp32 eval mode (eager attention unless overridden: additive float masks; "sdpa" passes boolean masks)."""
     extra.setdefault("attn_implementation", "eager")
-    common = dict(hidden_size=192, num_attention_heads=3, intermediate_size=256, vocab_size=120,
+    common = dict(hidden_size=hidden, num_attention_heads=heads, intermediate_size=256, vocab_size=120,
                   attention_probs_dropout_prob=0.0, hidden_dropout_prob=0.0)
     torch.manual_seed(0)
     if kind == "bert":
@@ -116,6 +116,38 @@ class FusedAttentionCpuTest(unittest.TestCase):
         fa.unpatch_model(model)
         torch.testing.assert_close(got[mask.bool()], ref[mask.bool()], rtol=RTOL, atol=ATOL)
 
+    def test_head_dim_32_matches(self):
+        # 4 heads x 32 (bge-small / MiniLM style): q goes unscaled, the reference scales the fp32 scores
+        for mode in ("bounds", "kb_pertile", "kb_accum"):
+            self.compare(tiny("bert", hidden=128, heads=4), [40, 17, 64, 1], 64, mask_mode=mode)
+            self.compare(tiny("bert", hidden=128, heads=4, attn_implementation="sdpa"), [40, 17], 48, mask_mode=mode)
+            self.compare(tiny("xlm-roberta", hidden=128, heads=4), [50, 9, 33], 50, pad_id=1, mask_mode=mode)
+
+    def test_head_dim_32_scale_not_doubled(self):
+        """The head-dim-32 forward hands q to the kernel unscaled: the reference receives the raw projection and
+        applies 32 ** -0.5 once."""
+        model = tiny("bert", hidden=128, heads=4)
+        fa.patch_model(model, "bert", reference=True, mask_mode="kb_accum")
+        seen = []
+        original = K.attn_ref_kb
+
+        def spy(q, k, v, kb, n_heads, scale=1.0):
+            seen.append((q.detach().clone(), scale))
+            return original(q, k, v, kb, n_heads, scale)
+
+        K.attn_ref_kb = spy
+        try:
+            output(model, *batch([10, 20], 20))
+        finally:
+            K.attn_ref_kb = original
+            fa.unpatch_model(model)
+        self.assertEqual(len(seen), 2)
+        self.assertAlmostEqual(seen[0][1], 32 ** -0.5)
+        attn = model.encoder.layer[0].attention.self
+        emb = model.embeddings(input_ids=batch([10, 20], 20)[0])
+        with torch.no_grad():
+            torch.testing.assert_close(seen[0][0], attn.query(emb), rtol=0, atol=0)
+
     def test_key_bias_modes_match(self):
         # the kb reference path (global layers) and bounds (ModernBERT sliding layers) in the same model
         for mode in ("kb_pertile", "kb_accum"):
@@ -194,13 +226,21 @@ class FusedAttentionCpuTest(unittest.TestCase):
         # 3 heads: never patched for the kernel
         self.assertFalse(fa.patch_model(tiny("bert"), "bert"))
         self.assertFalse(K.supported(3, 64, 128))
-        self.assertFalse(K.supported(12, 32, 128))          # MiniLM-L6 style head dim 32
+        self.assertTrue(K.supported(12, 32, 128))           # MiniLM-L6 / bge-small: head dim 32 (BERT-style)
+        self.assertTrue(all(K.supported(12, 32, L) for L in (128, 256, 384, 512)))
+        self.assertFalse(K.supported(12, 32, 128, rope=True))   # no fused-rotary head-dim-32 kernel
+        self.assertFalse(K.supported(12, 32, 64))
+        self.assertFalse(K.supported(12, 16, 128))
         self.assertFalse(K.supported(12, 64, 64))
         self.assertTrue(K.supported(12, 64, 384) and K.supported(16, 64, 512))
         # 12 x 64: only bfloat16 weights qualify for the kernel
         self.assertFalse(fa.patch_model(_bert_12x64(torch.float32), "bert"))
         attn = _bert_12x64(torch.bfloat16).encoder.layer[0].attention.self
         self.assertTrue(fa._module_supported(attn, 12, 64, reference=False))
+        attn = _bert_12x32(torch.bfloat16).encoder.layer[0].attention.self
+        self.assertTrue(fa._module_supported(attn, 12, 32, reference=False))
+        self.assertFalse(fa._module_supported(attn, 12, 32, reference=False, rope=True))
+        self.assertFalse(fa.patch_model(_bert_12x32(torch.float32), "bert"))
 
     def test_fallback_runs_original_forward(self):
         # reference-patched but asking for attention probabilities: the original forward runs and returns them
@@ -271,6 +311,7 @@ class FusedAttentionCpuTest(unittest.TestCase):
         self.assertEqual([K.head_group(16, L, 16) for L in K.SEQ_LENS], [8, 4, 2, 2])
         self.assertEqual([K.head_group(12, L, 12) for L in K.SEQ_LENS], [6, 4, 2, 2])
         self.assertEqual(K.head_group(3, 128, 12), 3)       # odd only: per-head QK^T path
+        self.assertEqual([K.head_group(12, L, 12, d=32) for L in K.SEQ_LENS], [12, 4, 4, 4])
 
     def test_plugin_import_does_not_import_nki(self):
         import subprocess
@@ -297,17 +338,18 @@ def _stub_ops():
     if _STUBS:
         return _STUBS
 
-    def heads_kb(q, k, v, kb):
+    def heads_kb(q, k, v, kb, d=64):
         n, L, HD = q.shape
         assert tuple(kb.shape) == (n, L) and kb.dtype == v.dtype, (kb.shape, kb.dtype)
-        return K.attn_ref_kb(q, k, v, kb, HD // 64).reshape(n * L, HD)
+        return K.attn_ref_kb(q, k, v, kb, HD // d, K.score_scale(d)).reshape(n * L, HD)
 
-    def heads(q, k, v, bnd):
+    def heads(q, k, v, bnd, d=64):
         n, L, HD = q.shape
-        H = HD // 64
+        H = HD // d
         lo, hi = _unpack_bounds(bnd, n, L, H)
-        out = [K.attn_ref(q[..., h * 64:(h + 1) * 64], k[..., h * 64:(h + 1) * 64], v[..., h * 64:(h + 1) * 64],
-                          lo.reshape(n, H, L)[:, h], hi.reshape(n, H, L)[:, h], 1) for h in range(H)]
+        out = [K.attn_ref(q[..., h * d:(h + 1) * d], k[..., h * d:(h + 1) * d], v[..., h * d:(h + 1) * d],
+                          lo.reshape(n, H, L)[:, h], hi.reshape(n, H, L)[:, h], 1, K.score_scale(d))
+               for h in range(H)]
         return torch.cat(out, -1).reshape(n * L, HD)
 
     @torch.library.custom_op("infinity_test::attn_tt", mutates_args=())
@@ -331,6 +373,17 @@ def _stub_ops():
 
     _STUBS.update(tt=attn_tt, ttr=attn_ttr)
 
+    # head dim 32: q arrives unscaled, the stub (like the kernel) applies 32 ** -0.5
+    @torch.library.custom_op("infinity_test::attn_tt32", mutates_args=())
+    def attn_tt32(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bnd: torch.Tensor) -> torch.Tensor:
+        return heads(q, k, v[..., v.shape[-1] - q.shape[-1]:], bnd, 32)
+
+    @attn_tt32.register_fake
+    def _(q, k, v, bnd):
+        return q.new_empty((q.shape[0] * q.shape[1], q.shape[2]))
+
+    _STUBS["tt32"] = attn_tt32
+
     for suffix in ("_kbp", "_kba"):
         def make(suffix):
             @torch.library.custom_op("infinity_test::attn_tt" + suffix, mutates_args=())
@@ -352,8 +405,17 @@ def _stub_ops():
             def _(cos, sin, qkv, kb):
                 return qkv.new_empty((qkv.shape[0] * qkv.shape[1], qkv.shape[2] // 3))
 
+            @torch.library.custom_op("infinity_test::attn_tt32" + suffix, mutates_args=())
+            def tt32_kb(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kb: torch.Tensor) -> torch.Tensor:
+                return heads_kb(q, k, v[..., v.shape[-1] - q.shape[-1]:], kb, 32)
+
+            @tt32_kb.register_fake
+            def _(q, k, v, kb):
+                return q.new_empty((q.shape[0] * q.shape[1], q.shape[2]))
+
             _STUBS["tt" + suffix] = tt_kb
             _STUBS["ttr" + suffix] = ttr_kb
+            _STUBS["tt32" + suffix] = tt32_kb
         make(suffix)
     return _STUBS
 
@@ -432,6 +494,7 @@ class KernelPathCpuTest(unittest.TestCase):
         ref = output(model, ids, mask)
         self._patched(model, mode)
         got = output(model, ids, mask)
+        torch._dynamo.reset()  # many tests compile in one process; keep under dynamo's recompile limit
         compiled = torch.compile(lambda i, m: output(model, i, m), backend="eager", fullgraph=True)(ids, mask)
         fa.unpatch_model(model)
         real = mask.bool()
@@ -449,6 +512,27 @@ class KernelPathCpuTest(unittest.TestCase):
     def test_modernbert_kernel_path(self):
         self._check(_modernbert_12x64(), [256, 200, 90], 256)
 
+    def test_bert_head_dim_32_kernel_path(self):
+        # 12 heads x 32 (hidden 384, bge-small / MiniLM): attn_tt32 ops, q unscaled
+        for mode in ("bounds", "kb_pertile", "kb_accum"):
+            self._check(_bert_12x32(torch.float32), [128, 60, 1], 128, mode)
+
+    def test_head_dim_32_wrappers(self):
+        torch.manual_seed(0)
+        H, L, n = 12, 128, 2
+        mask = torch.zeros((n, L), dtype=torch.long)
+        mask[0, :128] = 1
+        mask[1, :33] = 1
+        q, k, v = (torch.randn(n, L, H * 32) for _ in range(3))
+        lo, hi = K.row_bounds(mask)
+        want = K.attn_ref(q * 32 ** -0.5, k, v, lo, hi, H)      # scaling q first == scaling the scores
+        torch.testing.assert_close(K.attn_tt(q, k, v, lo, hi, H), want, rtol=1e-5, atol=1e-5)
+        kb = K.key_bias(mask, torch.float32)
+        for mode in ("kb_pertile", "kb_accum"):
+            torch.testing.assert_close(K.attn_tt_kb(q, k, v, kb, H, mode), want, rtol=1e-5, atol=1e-5)
+        with self.assertRaises(ValueError):
+            K.attn_tt(q[..., :H * 16], k[..., :H * 16], v[..., :H * 16], lo, hi, H)   # head dim 16
+
 
 def _modernbert_12x64():
     torch.manual_seed(0)
@@ -457,6 +541,14 @@ def _modernbert_12x64():
                                            local_attention=128, max_position_embeddings=512, pad_token_id=0,
                                            attn_implementation="eager")
     return transformers.ModernBertModel(config).eval()
+
+
+def _bert_12x32(dtype):
+    torch.manual_seed(0)
+    config = transformers.BertConfig(hidden_size=384, num_attention_heads=12, num_hidden_layers=1,
+                                     intermediate_size=64, vocab_size=50, max_position_embeddings=128,
+                                     attn_implementation="eager")
+    return transformers.BertModel(config, add_pooling_layer=False).to(dtype).eval()
 
 
 def _bert_12x64(dtype):

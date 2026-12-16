@@ -9,15 +9,17 @@ no head transposes around the custom call.
     from infinity_v3_neuron.fused_attention import patch_model
     patch_model(model, "bert")          # before torch.compile(..., backend="neuron")
 
-Kernel path (else the original forward runs): bfloat16 activations on a Neuron device, head dim 64, 12 or 16 heads,
-sequence length 128 / 256 / 384 / 512, eval mode, no cache, attention probabilities not requested, and a tensor
-mask (or none).
+Kernel path (else the original forward runs): bfloat16 activations on a Neuron device, head dim 64 (or 32 for
+BERT-style modules), 12 or 16 heads, sequence length 128 / 256 / 384 / 512, eval mode, no cache, attention
+probabilities not requested, and a tensor mask (or none).
 
 * BERT / RoBERTa / XLM-RoBERTa (``*SelfAttention``): q, k, v from the separate ``query`` / ``key`` / ``value``
-  Linear layers; q is scaled by ``head_dim ** -0.5`` (0.125: exact in bfloat16) before the kernel. Returns
+  Linear layers. Head dim 64: q is scaled by ``head_dim ** -0.5`` (0.125: exact in bfloat16) before the kernel.
+  Head dim 32 (bge-small, all-MiniLM-L6, ms-marco-MiniLM): 32 ** -0.5 is not exact in bfloat16, so q goes to the
+  kernel unscaled and the kernel applies the scale to the fp32 scores (inside the softmax exp). Returns
   ``(attn_output [B, L, H*D], None)`` like the original.
 * ModernBERT (``ModernBertAttention``): the fused ``Wqkv`` projection goes to the kernel unchanged; the rotary
-  embedding (``position_embeddings`` = (cos, sin), [B or 1, L, D]) is applied inside it. Returns
+  embedding (``position_embeddings`` = (cos, sin), [B or 1, L, D]) is applied inside it. Head dim 64 only. Returns
   ``(out_drop(Wo(attn_output)), None)``.
 
 Masks. The model passes its 4-D mask ([B, 1, L, L]: additive float with 0 = attend, or boolean with True = attend)
@@ -134,8 +136,9 @@ def _kernel_ok(module: Any, hidden_states: torch.Tensor, n_heads: int, head_dim:
         return False
     if reference:
         return True
-    return (_kernels().supported(n_heads, head_dim, hidden_states.shape[1]) and hidden_states.dtype == torch.bfloat16
-            and hidden_states.device.type != "cpu")
+    rope = hasattr(module, "Wqkv")      # ModernBERT: fused rotary embedding (head dim 64 only)
+    return (_kernels().supported(n_heads, head_dim, hidden_states.shape[1], rope)
+            and hidden_states.dtype == torch.bfloat16 and hidden_states.device.type != "cpu")
 
 
 def _bert_forward(self, hidden_states, attention_mask=None, cache=None, past_key_values=None, **kwargs):
@@ -150,7 +153,11 @@ def _bert_forward(self, hidden_states, attention_mask=None, cache=None, past_key
         return self._infinity_original_forward(hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
     K = _kernels()
     batch, length = hidden_states.shape[:2]
-    q = self.query(hidden_states) * self.scaling      # 0.125 for head dim 64: exact in bfloat16
+    if head_dim == K.D32:
+        # 32 ** -0.5 is not exact in bfloat16: q stays unscaled, the kernel scales the fp32 scores
+        q, scale = self.query(hidden_states), float(self.scaling)
+    else:
+        q, scale = self.query(hidden_states) * self.scaling, 1.0   # 0.125 for head dim 64: exact in bfloat16
     k = self.key(hidden_states)
     v = self.value(hidden_states)
     valid = key_valid(attention_mask, batch, length, hidden_states.device)
@@ -158,11 +165,11 @@ def _bert_forward(self, hidden_states, attention_mask=None, cache=None, past_key
     if mode != "bounds":
         kb = key_bias(valid, v.dtype)
         if reference:
-            return K.attn_ref_kb(q, k, v, kb, n_heads), None
+            return K.attn_ref_kb(q, k, v, kb, n_heads, scale), None
         return K.attn_tt_kb(q, k, v, kb, n_heads, mode), None
     lo, hi = query_bounds(valid)
     if reference:
-        out = K.attn_ref(q, k, v, lo, hi, n_heads)
+        out = K.attn_ref(q, k, v, lo, hi, n_heads, scale)
     else:
         out = K.attn_tt(q, k, v, lo, hi, n_heads)
     return out, None
@@ -203,12 +210,13 @@ def _modernbert_forward(self, hidden_states, position_embeddings=None, attention
 
 
 # ------------------------------------------------------------------------------------------------ patching
-def _module_supported(module: Any, n_heads: int, head_dim: int, reference: bool) -> bool:
+def _module_supported(module: Any, n_heads: int, head_dim: int, reference: bool, rope: bool = False) -> bool:
     if reference:
         return True
     K = _kernels()
     weight = next(module.parameters(), None)
-    return head_dim == K.D and n_heads in K.HEAD_COUNTS and weight is not None and weight.dtype == torch.bfloat16
+    head_ok = head_dim == K.D or (head_dim == K.D32 and not rope)
+    return head_ok and n_heads in K.HEAD_COUNTS and weight is not None and weight.dtype == torch.bfloat16
 
 
 def patch_model(model: Any, model_type: str | None = None, reference: bool = False,
@@ -220,7 +228,8 @@ def patch_model(model: Any, model_type: str | None = None, reference: bool = Fal
     at patch time, so set the variable before patching (and before compiling).
 
     ``model_type`` is the checkpoint's ``config.model_type`` (informational; modules are matched by class).
-    Without ``reference`` only modules the kernel can serve (head dim 64, 12 or 16 heads, bfloat16 weights) are
+    Without ``reference`` only modules the kernel can serve (head dim 64, or 32 for BERT-style modules; 12 or 16
+    heads; bfloat16 weights) are
     patched and the kernels are registered as torch custom ops (needs nki and torch-neuronx). Patched module names
     are listed in ``patched_modules(model)``. Idempotent."""
     del model_type
@@ -248,7 +257,7 @@ def patch_model(model: Any, model_type: str | None = None, reference: bool = Fal
             forward = _modernbert_forward
         else:
             continue
-        if not _module_supported(module, n_heads, head_dim, reference):
+        if not _module_supported(module, n_heads, head_dim, reference, rope=forward is _modernbert_forward):
             continue
         module._infinity_original_forward = module.forward
         setattr(module, PATCHED_ATTR, "reference" if reference else "kernel")

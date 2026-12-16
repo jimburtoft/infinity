@@ -12,6 +12,9 @@ Cases: H in {12, 16} heads x L in {128, 512} tokens, rows with different amounts
   * key-bias masking (attn_tt_kbp / attn_tt_kba / attn_ttr_kbp / attn_ttr_kba: kb [n, L] in the QK^T contraction)
     vs the reference and bitwise vs the bounds kernels, H in {12, 16} x L in {128, 384, 512}, varied padding, and a
     row with no real key.
+  * head dim 32 (attn_tt_d32 / attn_tt_kbp_d32 / attn_tt_kba_d32: q UNSCALED, 32 ** -0.5 applied in the exp;
+    four-head row-tiled QK^T) vs the reference (fp32 scores times 32 ** -0.5), H in {12, 16}, L in {128, 256, 384,
+    512}, padding, an empty row and a 2-program launch grid (per-head path); key-bias variants bitwise vs bounds.
 Errors are measured on real (non-padding) query rows.
 
     NEURON_PLATFORM_TARGET_OVERRIDE=trn2 python -m unittest tests.test_attn_short_sim -v
@@ -62,24 +65,24 @@ def kernel_bounds(lo, hi, H):
     return A.pack_bounds(rep(lo), rep(hi))
 
 
-def head_major(x, H):
+def head_major(x, H, d=D):
     n, L = x.shape[:2]
-    return x.reshape(n, L, H, D).transpose(0, 2, 1, 3).astype(np.float32)
+    return x.reshape(n, L, H, d).transpose(0, 2, 1, 3).astype(np.float32)
 
 
-def reference(q, k, v, lo, hi, H):
-    """q (pre-scaled), k, v [n, L, H*64] -> [n*L, H*64] fp32."""
+def reference(q, k, v, lo, hi, H, d=D, scale=1.0):
+    """q (pre-scaled, or unscaled with ``scale``), k, v [n, L, H*d] -> [n*L, H*d] fp32."""
     bf = ml_dtypes.bfloat16
     n, L = q.shape[:2]
-    s = np.einsum("nhid,nhjd->nhij", head_major(q, H), head_major(k, H))
+    s = np.einsum("nhid,nhjd->nhij", head_major(q, H, d), head_major(k, H, d)) * np.float32(scale)
     j = np.arange(L)[None, None, None, :]
     allowed = (j >= lo[:, None, :, None]) & (j < hi[:, None, :, None])
     s = np.where(allowed, s, -np.inf)
     s = s - s.max(-1, keepdims=True)
     p = np.exp(s)
     p /= p.sum(-1, keepdims=True)
-    o = np.einsum("nhij,nhjd->nhid", p.astype(bf).astype(np.float32), head_major(v, H))
-    return o.transpose(0, 2, 1, 3).reshape(n * L, H * D)
+    o = np.einsum("nhij,nhjd->nhid", p.astype(bf).astype(np.float32), head_major(v, H, d))
+    return o.transpose(0, 2, 1, 3).reshape(n * L, H * d)
 
 
 def rope_tables(n, L, theta, shared):
@@ -131,6 +134,13 @@ class AttnShortSimTest(unittest.TestCase):
         self.assertEqual([A.head_group(16 * 4, L, 16) for L in A.SEQ_LENS], [8, 4, 2, 2])
         self.assertEqual([A.head_group(12 * 4, L, 12) for L in A.SEQ_LENS], [6, 4, 2, 2])
         self.assertEqual(A.head_group(6, 256, 12), 2)  # half a row per program (launch grid 2, one row)
+        # head dim 32: multiples of 4 (four-head row tiling); per-head fallback when none divides
+        self.assertEqual([A.head_group(12 * 4, L, 12, d=32) for L in A.SEQ_LENS], [12, 4, 4, 4])
+        self.assertEqual([A.head_group(16 * 4, L, 16, d=32) for L in A.SEQ_LENS], [16, 8, 4, 4])
+        self.assertEqual(A.head_group(6, 128, 12, d=32), 6)       # 6 heads per program: per-head path
+        self.assertEqual(A.head_group(12 * 4, 128, 12, rowtile=False, d=32), 6)   # kb_pertile
+        self.assertEqual(A.score_scale(64), 1.0)
+        self.assertAlmostEqual(A.score_scale(32), 32 ** -0.5)
 
     def test_tt_padding(self):
         bf = ml_dtypes.bfloat16
@@ -227,6 +237,100 @@ class AttnShortSimTest(unittest.TestCase):
         ref = reference(q, k, v, *bounds([1, 50], L), H)
         for mode, kern in (("kb_pertile", A.attn_tt_kbp_kernel), ("kb_accum", A.attn_tt_kba_kernel)):
             self.check("tt %s empty row" % mode, nki.simulate(kern)(q, k, v, kb), ref, [L, 50], L)
+
+
+class AttnShortD32SimTest(unittest.TestCase):
+    """Head dim 32 (bge-small / MiniLM: 12 heads x 32): unscaled q, four-head row tiling."""
+    D32 = 32
+
+    def setUp(self):
+        if nki is None:
+            self.skipTest("nki simulator (nki, ml_dtypes) is not installed")
+
+    check = AttnShortSimTest.check
+
+    def data(self, rng, H, L, n):
+        bf = ml_dtypes.bfloat16
+        HD = H * self.D32
+        q = (rng.standard_normal((n, L, HD)) * 1.5).astype(bf)    # unscaled: the kernel applies 32 ** -0.5
+        k = (rng.standard_normal((n, L, HD)) * 1.5).astype(bf)
+        v = rng.standard_normal((n, L, HD)).astype(bf)
+        return q, k, v
+
+    def ref(self, q, k, v, lo, hi, H):
+        return reference(q, k, v, lo, hi, H, d=self.D32, scale=self.D32 ** -0.5)
+
+    def test_tt_padding(self):
+        bf = ml_dtypes.bfloat16
+        rng = np.random.default_rng(10)
+        for H, L, lengths in D32_CASES:
+            n = len(lengths)
+            q, k, v = self.data(rng, H, L, n)
+            lo, hi = bounds(lengths, L)
+            ref = self.ref(q, k, v, lo, hi, H)
+            bnd = kernel_bounds(lo, hi, H)
+            junk = (rng.standard_normal((n, L, 2 * H * self.D32)) * 100).astype(bf)
+            qkv = np.ascontiguousarray(np.concatenate([junk, v], -1))
+            for vname, vsrc in (("v", v), ("qkv", qkv)):
+                out = nki.simulate(A.attn_tt_d32_kernel)(q, k, vsrc, bnd)
+                self.check("tt d32 H=%d L=%d len=%s %s" % (H, L, lengths, vname), out, ref, lengths, L)
+
+    def test_tt_key_bias(self):
+        rng = np.random.default_rng(11)
+        for H, L, lengths in D32_KB_CASES:
+            n = len(lengths)
+            q, k, v = self.data(rng, H, L, n)
+            lo, hi = bounds(lengths, L)
+            ref = self.ref(q, k, v, lo, hi, H)
+            kb = key_bias_np(lengths, L)
+            base = np.asarray(nki.simulate(A.attn_tt_d32_kernel)(q, k, v, kernel_bounds(lo, hi, H))).astype(np.float32)
+            real = np.concatenate([np.arange(L) < m for m in lengths])
+            for mode, kern in (("kb_pertile", A.attn_tt_kbp_d32_kernel), ("kb_accum", A.attn_tt_kba_d32_kernel)):
+                name = "tt d32 %s H=%d L=%d len=%s" % (mode, H, L, lengths)
+                out = self.check(name, nki.simulate(kern)(q, k, v, kb), ref, lengths, L)
+                self.assertTrue(np.array_equal(out[real], base[real]), name + ": differs from the bounds kernel")
+
+    def test_scale_is_applied(self):
+        """Negative control: the d32 kernel must not match the unscaled-softmax reference."""
+        rng = np.random.default_rng(12)
+        H, L, lengths = 12, 128, [128]
+        q, k, v = self.data(rng, H, L, 1)
+        lo, hi = bounds(lengths, L)
+        out = np.asarray(nki.simulate(A.attn_tt_kba_d32_kernel)(q, k, v, key_bias_np(lengths, L))).astype(np.float32)
+        wrong = reference(q, k, v, lo, hi, H, d=self.D32, scale=1.0)
+        self.assertGreater(float(np.abs(out - wrong).max()), 0.1)
+
+    def test_empty_row_and_launch_grid_2(self):
+        """A row with no real key (kb keeps key 0); and a 2-program grid with one row (6 heads per program: no
+        multiple of 4 divides, so the per-head K = 32 QK^T path runs)."""
+        rng = np.random.default_rng(13)
+        H, L = 12, 128
+        q, k, v = self.data(rng, H, L, 2)
+        kb = key_bias_np([0, 50], L)
+        ref = self.ref(q, k, v, *bounds([1, 50], L), H)
+        for mode, kern in (("kb_pertile", A.attn_tt_kbp_d32_kernel), ("kb_accum", A.attn_tt_kba_d32_kernel)):
+            self.check("tt d32 %s empty row" % mode, nki.simulate(kern)(q, k, v, kb), ref, [L, 50], L)
+        q1, k1, v1 = q[:1], k[:1], v[:1]
+        lo, hi = bounds([90], L)
+        ref1 = self.ref(q1, k1, v1, lo, hi, H)
+        out = nki.simulate(A.attn_tt_d32_kernel[2])(q1, k1, v1, kernel_bounds(lo, hi, H))
+        self.check("tt d32 grid=2 H=12 L=128 len=[90]", out, ref1, [90], L)
+        out = nki.simulate(A.attn_tt_kba_d32_kernel[2])(q1, k1, v1, key_bias_np([90], L))
+        self.check("tt d32 kb_accum grid=2 H=12 L=128 len=[90]", out, ref1, [90], L)
+
+
+# head dim 32 cases (H, L, per-row lengths): H = 12 (bge-small / MiniLM) at every bucket, H = 16 for G = 16 / 8
+D32_CASES = [
+    (12, 128, [128, 70]),     # G = 12: 3 head blocks, GT = 12 (P^T in two bank-sized chunks)
+    (12, 512, [512, 300]),    # G = 4, GT = 16
+]
+D32_KB_CASES = [
+    (12, 128, [128, 70, 1]),
+    (12, 256, [256, 100]),
+    (12, 384, [384, 200]),    # padded S stride (512 per head)
+    (12, 512, [300]),
+    (16, 128, [100]),         # G = 16: 4 head blocks, one kb matmul over 512 moving columns
+]
 
 
 def key_bias_np(lengths, L):

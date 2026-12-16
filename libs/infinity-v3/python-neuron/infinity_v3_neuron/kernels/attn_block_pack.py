@@ -8,7 +8,9 @@ query / key / value / attention output dense layers and the post-LayerNorm weigh
 as fp32 NumPy arrays (cast wqk / wv / wo to the model dtype):
   wqk [H, 2H] = [Wq^T * scale | Wk^T],  bqk [128, 2H/128] (bqk[p, c] = [bq * scale | bk][128 c + p]),
   wv / wo [H, H] (transposed), bv / bo / g / b [128, H] broadcast.
-``scale`` = 1/sqrt(head_dim) (0.125 for 64: a power of two, so the fold is exact in bf16).
+``scale`` = 1/sqrt(head_dim) (0.125 for 64: a power of two, so the fold is exact in bf16). For head dim 32 pass
+``scale=1.0``: 1/sqrt(32) is not exact in bf16, so attn_block_d32_kernel applies it to the fp32 scores instead; the
+natural feature order then puts heads 4c .. 4c + 3 in feature group c (the four-head row tiling).
 With ``cos`` / ``sin`` ([L, 64] RoPE tables) the q / k features are lane-permuted for attn_block_rope_kernel and
 ``cs`` [2, 128, L] is returned too; without them the natural order is kept (feature group c = heads 2c, 2c + 1).
 """

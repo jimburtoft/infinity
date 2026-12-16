@@ -46,6 +46,21 @@ Head groups G (even, NH % G == 0, (G/2) * SW <= 512 fp32 so each S half is one P
   head's slice crosses a bank boundary).
 Limits: D = 64, H % 128 == 0 (even head count), L % 128 == 0, L <= 512, B % programs == 0, right or arbitrary
 key padding (key bias), inference only.
+
+Head dim 32 (attn_block_d32_kernel, rope=False only; bge-small / MiniLM: 12 heads x 32, H = 384): d is a trace-time
+constant of _body (d in {32, 64}, R = 128 // d heads per 128-feature group).
+  * Feature group c of the natural-order Q / K projections holds FOUR heads 4c + e at partitions 32e..32e+31, which is
+    the four-head row-tiled QK^T layout: per head block, four K = 32 row-tile matmuls (tile_position (32e, 0),
+    tile_size (32, 128)) into four separately allocated PSUM tiles s_t[e] (NCC_IGCA078: a row tile never writes
+    partitions 32-127 of a shared 128-partition tile), each preceded by one rank-1 kb matmul (ones / kb rows at
+    partition 32e).
+  * 32 ** -0.5 is not a power of two: pack_block(..., scale=1.0) keeps Wq / bq unscaled and the kernel applies the
+    scale in fp32 inside the exp: P = exp(scale*S - scale*max) (negated max from PSUM times scale, activation
+    scale=32 ** -0.5). Padding keys: scale*(s + KB_NEG) ~ -5792 -> exp = 0.0.
+  * Head groups G (multiple of 4, NH % G == 0, (G/4) * SW <= 512, G * 33 * 4 <= 2 KiB): NH = 12: L = 128 G = 12,
+    L = 256 / 384 / 512 G = 4. PSUM per query tile: 4 S tiles (1 bank each) + O [128, G, 33] fp32 (1 bank).
+  * V / O tiles are [128, 32] per head (va [128, ntw, NH, 33]); PV contracts over the 128 keys, unchanged.
+The D = 64 kernels trace the same instruction sequence as before the head-dim generalisation.
 """
 
 try:
@@ -61,6 +76,7 @@ except ImportError:  # torch-only environment: only the host helpers are usable
 
 P = 128
 D = 64
+D32 = 32
 FMAX = 512
 LMAX = 512
 PSUM_BANK = 2048        # bytes per partition per PSUM bank
@@ -82,14 +98,16 @@ def s_width(L):
     return L if (PSUM_BANK // 4) % L == 0 else PSUM_BANK // 4
 
 
-def head_group(NH, L):
+def head_group(NH, L, d=D):
     """Heads per softmax group: the largest even G with NH % G == 0, (G/2) * s_width(L) <= 512 (each S half of the
     head-pair layout, or half of the per-head S tile, is <= one bank) and G * 65 * 4 <= 2 KiB (PV output in one
-    bank: a matmul cannot write across banks)."""
+    bank: a matmul cannot write across banks). ``d`` = 32: multiples of R = 4 (one head block per row-tile tile
+    column block), (G/4) * s_width(L) <= 512 and G * 33 * 4 <= 2 KiB."""
     sw = s_width(L)
-    best = 2
-    for g in range(2, NH + 1, 2):
-        if NH % g == 0 and (g // 2) * sw <= PSUM_BANK // 4 and g * (D + 1) * 4 <= PSUM_BANK:
+    R = P // d
+    best = R
+    for g in range(R, NH + 1, R):
+        if NH % g == 0 and (g // R) * sw <= PSUM_BANK // 4 and g * (d + 1) * 4 <= PSUM_BANK:
             best = g
     return best
 
@@ -110,15 +128,18 @@ def _ln_finish(s_sb, mean, rstd, ga, be, y_hbm, row0, H, dt):
     nisa.dma_compute(dst=y_hbm[nl.ds(row0, P), 0:H], srcs=[v_sb, be], reduce_op=nl.add)
 
 
-def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm, kb_hbm, cs_hbm, eps, rope):
-    R, H = x_hbm.shape
+def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm, kb_hbm, cs_hbm, eps, rope, d=D):
+    kernel_assert(d == D or (d == D32 and not rope), "head dim must be 64, or 32 without RoPE")
+    NR, H = x_hbm.shape
     B, L = kb_hbm.shape
-    NH = H // D
+    NH = H // d
     half = D // 2
     quad = P // half                       # rope: heads per 128-lane group (4)
     NQ = NH // quad                        # rope: lane groups per parity
-    kernel_assert(NH * D == H and H % P == 0, "H must be a multiple of 128 (heads of 64)")
-    kernel_assert(R == B * L, "x must be [B*L, H] with kb [B, L]")
+    RT = P // d                            # heads per 128-feature group (row tiles of the QK^T): 2, or 4 at d = 32
+    qks = 1.0 if d == D else float(d) ** -0.5   # score scale applied in the exp (d = 64: folded into Wq / bq)
+    kernel_assert(NH * d == H and H % P == 0, "H must be a multiple of 128 (whole heads)")
+    kernel_assert(NR == B * L, "x must be [B*L, H] with kb [B, L]")
     kernel_assert(L % P == 0 and L <= LMAX, "needs L % 128 == 0 and L <= 512")
     kernel_assert(tuple(wqk_hbm.shape) == (H, 2 * H), "wqk must be [H, 2H]")
     kernel_assert(tuple(bqk_hbm.shape) == (P, 2 * H // P), "bqk must be [128, 2H/128]")
@@ -137,9 +158,9 @@ def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm,
     Bp = B // n_prog
     n_k = H // P                           # contraction tiles over H (= feature groups of one projection)
     nt = L // P                            # token tiles per sequence
-    G = head_group(NH, L)
+    G = head_group(NH, L, d)
     NG = NH // G
-    NPg = G // 2                           # head pairs per group (rope=False)
+    NPg = G // RT                          # head blocks (pairs, or quads at d = 32) per group (rope=False)
     SW = s_width(L)
     n_ko = div_ceil(H, FMAX)
     fmax = nl.tile_size.bn_stats_fmax
@@ -151,7 +172,7 @@ def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm,
     LW = L * SP                            # projection moving width (<= 512)
     ntw = nt * SP                          # token tiles per pass
 
-    y_hbm = nl.ndarray((R, H), dtype=dt, buffer=nl.shared_hbm)
+    y_hbm = nl.ndarray((NR, H), dtype=dt, buffer=nl.shared_hbm)
 
     # ---------------- resident weights / constants ----------------
     wqk = nl.ndarray((P, n_k, 2 * H), dtype=wqk_hbm.dtype, buffer=nl.sbuf)
@@ -184,8 +205,8 @@ def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm,
             nisa.tensor_copy(dst=cosw[:, sp * L:(sp + 1) * L], src=cos_t)
             nisa.tensor_copy(dst=sinw[:, sp * L:(sp + 1) * L], src=sin_t)
     else:
-        # rows 0 and 64 are the stationary operands of the rank-1 key-bias matmuls of the two row tiles (a row-tiled
-        # matmul reads its operands at SBUF partition tile_position[0])
+        # rows e*d (0 / 64, or 0 / 32 / 64 / 96) are the stationary operands of the rank-1 key-bias matmuls of the
+        # row tiles (a row-tiled matmul reads its operands at SBUF partition tile_position[0])
         ones = nl.ndarray((P, P), dtype=dt, buffer=nl.sbuf)
         nisa.memset(dst=ones, value=1.0)
 
@@ -251,7 +272,7 @@ def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm,
                                          engine=nisa.engine.unknown)
         else:
             # ---------------- Q/K projection + bias, natural layout -> qT / kT [128, H/128, LW] ----------------
-            # qT[e*64 + c, gp, i] = q[token i, head 2 gp + e, dim c]: the head-pair layout of the row-tiled QK^T
+            # qT[e*d + c, gp, i] = q[token i, head RT gp + e, dim c]: the head-block layout of the row-tiled QK^T
             qT = nl.ndarray((P, n_k, LW), dtype=dt, buffer=nl.sbuf)
             kT = nl.ndarray((P, n_k, LW), dtype=dt, buffer=nl.sbuf)
             for qk in range(2):
@@ -265,29 +286,29 @@ def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm,
                         nisa.nc_matmul(dst=ps, stationary=wqk[:, kt, gi * P:(gi + 1) * P], moving=xT[:, kt, :],
                                        accumulate=(kt > 0))
                     nisa.activation(dst=dst_t[:, c, :], op=nl.copy, data=ps, bias=bqk[:, gi:gi + 1])
-            # key bias rows (partitions 0 and 64) per sequence, replicated over the NPg pairs of a group
+            # key bias rows (partitions e*d) per sequence, replicated over the NPg head blocks of a group
             kbts = []
             for sp in range(SP):
                 kbt = nl.ndarray((P, NPg, L), dtype=dt, buffer=nl.sbuf)
-                for e in range(2):
-                    nisa.dma_copy(dst=kbt[e * D:e * D + 1, :, :],
+                for e in range(RT):
+                    nisa.dma_copy(dst=kbt[e * d:e * d + 1, :, :],
                                   src=kb_hbm.ap(pattern=[[L, 1], [0, NPg], [1, L]], offset=(bseq + sp) * L))
                 kbts.append(kbt)
 
-        # ---------------- V projection (token-major) + bias -> va [128, ntw, NH, 65] ----------------
-        va = nl.ndarray((P, ntw, NH, D + 1), dtype=dt, buffer=nl.sbuf)
-        nisa.memset(dst=va[:, :, :, D:D + 1], value=1.0, engine=nisa.engine.gpsimd)
+        # ---------------- V projection (token-major) + bias -> va [128, ntw, NH, d + 1] ----------------
+        va = nl.ndarray((P, ntw, NH, d + 1), dtype=dt, buffer=nl.sbuf)
+        nisa.memset(dst=va[:, :, :, d:d + 1], value=1.0, engine=nisa.engine.gpsimd)
         for t in range(ntw):
             for ko in range(n_ko):
                 k0 = ko * FMAX
                 nk = min(FMAX, H - k0)
-                hv = nk // D
+                hv = nk // d
                 pv = nl.ndarray((P, FMAX), dtype=nl.float32, buffer=nl.psum)
                 for kt in range(n_k):
                     nisa.nc_matmul(dst=pv[:, 0:nk], stationary=xT[:, kt, t * P:(t + 1) * P],
                                    moving=wv[:, kt, k0:k0 + nk], accumulate=(kt > 0))
-                h0 = k0 // D
-                nisa.tensor_tensor(dst=va[:, t, h0:h0 + hv, 0:D], data1=pv[:, 0:nk], data2=bv[:, k0:k0 + nk],
+                h0 = k0 // d
+                nisa.tensor_tensor(dst=va[:, t, h0:h0 + hv, 0:d], data1=pv[:, 0:nk], data2=bv[:, k0:k0 + nk],
                                    op=nl.add)
 
         # ---------------- attention + o_proj + residual + LN stats, per query tile ----------------
@@ -313,61 +334,65 @@ def _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm,
                     s_views = [S[:, hl, 0:L] for hl in range(G)]
                     nb_views = [negmax[:, hl:hl + 1] for hl in range(G)]
                 else:
-                    s_ev = nl.ndarray((P, NPg, SW), dtype=nl.float32, buffer=nl.psum)
-                    s_od = nl.ndarray((P, NPg, SW), dtype=nl.float32, buffer=nl.psum)
+                    # one separately allocated PSUM tile per row tile e (head RT*pp + e of every block pp)
+                    s_t = []
+                    for e in range(RT):
+                        s_t.append(nl.ndarray((P, NPg, SW), dtype=nl.float32, buffer=nl.psum))
                     kbt = kbts[sp]
                     # S = kb (rank-1, overwrite), then += q k^T (row tiles accumulate). One bias matmul covers all
-                    # NPg pairs of a half when they are contiguous (SW == L, NPg*L <= 512 moving columns).
-                    for e in range(2):
-                        s_h = s_ev
-                        if e == 1:
-                            s_h = s_od
+                    # NPg blocks of a tile when they are contiguous (SW == L, NPg*L <= 512 moving columns).
+                    for e in range(RT):
+                        s_h = s_t[e]
                         if SW == L and NPg * L <= FMAX:
-                            nisa.nc_matmul(dst=s_h[:, :, 0:L].flatten_dims(1, 2), stationary=ones[e * D:e * D + 1, 0:P],
-                                           moving=kbt[e * D:e * D + 1, :, :].flatten_dims(1, 2),
-                                           tile_position=(e * D, 0), tile_size=(32, P), accumulate=False)
+                            nisa.nc_matmul(dst=s_h[:, :, 0:L].flatten_dims(1, 2), stationary=ones[e * d:e * d + 1, 0:P],
+                                           moving=kbt[e * d:e * d + 1, :, :].flatten_dims(1, 2),
+                                           tile_position=(e * d, 0), tile_size=(32, P), accumulate=False)
                         else:
                             for pp in range(NPg):
-                                nisa.nc_matmul(dst=s_h[:, pp, 0:L], stationary=ones[e * D:e * D + 1, 0:P],
-                                               moving=kbt[e * D:e * D + 1, pp, :],
-                                               tile_position=(e * D, 0), tile_size=(32, P), accumulate=False)
+                                nisa.nc_matmul(dst=s_h[:, pp, 0:L], stationary=ones[e * d:e * d + 1, 0:P],
+                                               moving=kbt[e * d:e * d + 1, pp, :],
+                                               tile_position=(e * d, 0), tile_size=(32, P), accumulate=False)
                     for pp in range(NPg):
-                        gp = gg * NPg + pp             # head pair = 128-feature group of the projections
-                        nisa.nc_matmul(dst=s_ev[:, pp, 0:L], stationary=qT[0:D, gp, nl.ds(qcol, P)],
-                                       moving=kT[0:D, gp, c0:c0 + L], tile_position=(0, 0), tile_size=(D, P),
-                                       accumulate=True)
-                        nisa.nc_matmul(dst=s_od[:, pp, 0:L], stationary=qT[D:P, gp, nl.ds(qcol, P)],
-                                       moving=kT[D:P, gp, c0:c0 + L], tile_position=(D, 0), tile_size=(D, P),
-                                       accumulate=True)
-                    nmax = nl.ndarray((P, 2, NPg), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_reduce(dst=nmax[:, 0, :], op=nl.maximum, data=s_ev[:, :, 0:L], axis=2, negate=True)
-                    nisa.tensor_reduce(dst=nmax[:, 1, :], op=nl.maximum, data=s_od[:, :, 0:L], axis=2, negate=True)
+                        gp = gg * NPg + pp             # head block = 128-feature group of the projections
+                        for e in range(RT):
+                            nisa.nc_matmul(dst=s_t[e][:, pp, 0:L], stationary=qT[e * d:(e + 1) * d, gp, nl.ds(qcol, P)],
+                                           moving=kT[e * d:(e + 1) * d, gp, c0:c0 + L], tile_position=(e * d, 0),
+                                           tile_size=(d, P), accumulate=True)
+                    nmax = nl.ndarray((P, RT, NPg), dtype=nl.float32, buffer=nl.sbuf)
+                    for e in range(RT):
+                        nisa.tensor_reduce(dst=nmax[:, e, :], op=nl.maximum, data=s_t[e][:, :, 0:L], axis=2,
+                                           negate=True)
+                    if qks != 1.0:
+                        # exp(qks*S - qks*max): bias = qks * (-max), fp32
+                        nmx = nmax
+                        nmax = nl.ndarray((P, RT, NPg), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_scalar(dst=nmax, data=nmx, op0=nl.multiply, operand0=qks)
 
                     s_views = []
                     nb_views = []
                     for hl in range(G):
-                        if hl % 2 == 0:
-                            s_views.append(s_ev[:, hl // 2, 0:L])
-                        else:
-                            s_views.append(s_od[:, hl // 2, 0:L])
-                        nb_views.append(nmax[:, hl % 2, hl // 2:hl // 2 + 1])
+                        s_views.append(s_t[hl % RT][:, hl // RT, 0:L])
+                        nb_views.append(nmax[:, hl % RT, hl // RT:hl // RT + 1])
 
                 Pm = nl.ndarray((P, G, L), dtype=dt, buffer=nl.sbuf)
                 for hl in range(G):
-                    nisa.activation(dst=Pm[:, hl, :], op=nl.exp, data=s_views[hl], bias=nb_views[hl])
+                    if qks != 1.0:
+                        nisa.activation(dst=Pm[:, hl, :], op=nl.exp, data=s_views[hl], bias=nb_views[hl], scale=qks)
+                    else:
+                        nisa.activation(dst=Pm[:, hl, :], op=nl.exp, data=s_views[hl], bias=nb_views[hl])
                 PT = nl.ndarray((P, G, nt, P), dtype=dt, buffer=nl.sbuf)
                 nisa.dma_transpose(dst=PT.ap(pattern=[[G * L, P], [1, 1], [P, G * nt], [1, P]], offset=0),
                                    src=Pm.ap(pattern=[[G * L, P], [1, 1], [P, G * nt], [1, P]], offset=0))
-                O = nl.ndarray((P, G, D + 1), dtype=nl.float32, buffer=nl.psum)
+                O = nl.ndarray((P, G, d + 1), dtype=nl.float32, buffer=nl.psum)
                 for hl in range(G):
                     h = gg * G + hl
                     for kt in range(nt):
                         nisa.nc_matmul(dst=O[:, hl, :], stationary=PT[:, hl, kt, :], moving=va[:, t_off + kt, h, :],
                                        accumulate=(kt > 0))
                 rs = nl.ndarray((P, G, 1), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.reciprocal(dst=rs, data=O[:, :, D:D + 1])
-                o3 = o_sb[:, gg * G * D:(gg + 1) * G * D].reshape((P, G, D))
-                nisa.tensor_tensor(dst=o3, data1=O[:, :, 0:D], data2=rs.ap(pattern=[[G, P], [1, G], [0, D]], offset=0),
+                nisa.reciprocal(dst=rs, data=O[:, :, d:d + 1])
+                o3 = o_sb[:, gg * G * d:(gg + 1) * G * d].reshape((P, G, d))
+                nisa.tensor_tensor(dst=o3, data1=O[:, :, 0:d], data2=rs.ap(pattern=[[G, P], [1, G], [0, d]], offset=0),
                                    op=nl.multiply)
 
             # o^T for the output projection
@@ -411,3 +436,10 @@ def attn_block_rope_kernel(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_h
                            eps=1e-12):
     """NewBERT attention block with RoPE (lane-permuted wqk / bqk and cs from pack_block(..., rope tables))."""
     return _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm, kb_hbm, cs_hbm, eps, True)
+
+
+@_jit
+def attn_block_d32_kernel(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm, kb_hbm, eps=1e-12):
+    """BERT attention block with head dim 32 (bge-small / MiniLM). wqk / bqk packed with pack_block(..., scale=1.0):
+    q UNSCALED; the kernel applies 32 ** -0.5 in fp32 inside the exp. Four-head row-tiled QK^T (module docstring)."""
+    return _body(x_hbm, wqk_hbm, bqk_hbm, wv_hbm, bv_hbm, wo_hbm, bo_hbm, g_hbm, b_hbm, kb_hbm, None, eps, False, D32)

@@ -199,6 +199,42 @@ class FusedBlockCpuTest(unittest.TestCase):
         compare(self, self.track(tiny("bert", attn_implementation="sdpa")), [40, 17], 48,
                 lambda m: fb.patch_block(m, reference=True))
 
+    def test_head_dim_32_block_matches(self):
+        # 4 heads x 32 (hidden 128): Wq packed unscaled, the reference scales the fp32 scores by 32 ** -0.5
+        compare(self, self.track(tiny("bert", hidden=128, heads=4, inter=256)), [40, 17, 64, 1], 64,
+                lambda m: fb.patch_block(m, reference=True))
+        compare(self, self.track(tiny("xlm-roberta", hidden=128, heads=4, inter=256)), [50, 9, 33], 50,
+                lambda m: fb.patch_block(m, reference=True), pad_id=1)
+
+        def both(m):
+            return fb.patch_block(m, reference=True) + fm.patch_mlp(m, reference=True)
+        # bge-small shape family: hidden 384 = 12 x 32, intermediate 1536
+        compare(self, self.track(tiny("bert", hidden=384, heads=12, inter=1536)), [40, 17, 64], 64, both)
+
+    def test_pack_head_dim_32_unscaled(self):
+        """Head dim 32: pack_module keeps Wq / bq unscaled (1/sqrt(32) is not exact in bf16); the d32 op is
+        selected and the kernel-side score scale is 32 ** -0.5."""
+        model = tiny("bert", hidden=128, heads=4)
+        attn = model.encoder.layer[0].attention
+        for p in model.parameters():
+            p.requires_grad_(False)
+        pk = fb.pack_module(attn)
+        H = 128
+        torch.testing.assert_close(pk["wqk"][:, :H], attn.self.query.weight.t(), rtol=0, atol=0)
+        torch.testing.assert_close(fb.unpack_cols(pk["bqk"]), torch.cat([attn.self.query.bias, attn.self.key.bias]),
+                                   rtol=0, atol=0)
+        self.assertEqual((fb.op_name(32), fb.op_name(64)), ("attn_block_d32", "attn_block"))
+        self.assertEqual((fb.pack_scale(64), fb.pack_scale(32)), (0.125, 1.0))
+        self.assertEqual(fb.score_scale(64), 1.0)
+        self.assertAlmostEqual(fb.score_scale(32), 32 ** -0.5)
+
+    def test_mlp_gate_bge_small(self):
+        """fused_mlp admits hidden 384 / intermediate 1536 (bge-small) in bf16; the resident kernel is chosen."""
+        from infinity_v3_neuron.kernels.mlp_ln import mlp_weights_fit
+        layer = tiny("bert", hidden=384, heads=12, inter=1536).to(torch.bfloat16).encoder.layer[0]
+        self.assertTrue(fm._supported(layer, reference=False))
+        self.assertTrue(mlp_weights_fit(384, 1536, 2))
+
     def test_odd_head_count(self):
         # 3 heads x 64 (hidden 192 is not a multiple of 128: reference mode only)
         compare(self, self.track(tiny("bert", hidden=192, heads=3, inter=256)), [20, 9], 24,
@@ -294,7 +330,8 @@ class FusedBlockCpuTest(unittest.TestCase):
         try:
             self.assertEqual(fb.patch_block(tiny("bert")), 0)                      # fp32 weights
             self.assertEqual(fb.patch_block(tiny("bert", hidden=192, heads=3).to(torch.bfloat16)), 0)  # H % 128
-            self.assertEqual(fb.patch_block(tiny("bert", hidden=256, heads=8).to(torch.bfloat16)), 0)  # head dim 32
+            self.assertEqual(fb.patch_block(tiny("bert", hidden=256, heads=16).to(torch.bfloat16)), 0)  # head dim 16
+            self.assertEqual(fb.patch_block(tiny("bert", hidden=256, heads=8).to(torch.bfloat16)), 2)  # head dim 32
             self.assertEqual(fb.patch_block(tiny("bert").to(torch.bfloat16)), 2)
         finally:
             fb._OPS.clear()

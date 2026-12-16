@@ -14,11 +14,14 @@ kernel runs it supersedes fused_attention on ``self.self`` and res_ln on ``self.
 
 The mask is the model's 4-D attention mask (or None); its key-padding vector (fused_attention.key_valid) becomes the
 additive key bias kb [B, L] = 0 / -32768 (fused_attention.key_bias, exact in bf16), with tensor ops only
-(fullgraph-compilable). The 1/sqrt(64) = 1/8 score scale is folded into Wq / bq at pack time (exact: a power of two).
+(fullgraph-compilable). Head dim 64: the 1/sqrt(64) = 1/8 score scale is folded into Wq / bq at pack time (exact: a
+power of two). Head dim 32 (bge-small, all-MiniLM-L6, ms-marco-MiniLM; ``infinity_neuron::attn_block_d32``): 1/sqrt(32)
+is not exact in bf16, so Wq / bq are packed unscaled and the kernel applies the scale to the fp32 scores inside the
+softmax exp.
 
 Weights are packed once at patch time (kernels/attn_block_pack.pack_block) as buffers of the attention module, so
-``model.to(device)`` moves them. Only modules with head dim 64, hidden size a multiple of 128 and bfloat16 weights are
-patched for the kernel.
+``model.to(device)`` moves them. Only modules with head dim 64 or 32, hidden size a multiple of 128 and bfloat16
+weights are patched for the kernel.
 
 ``reference=True`` patches with a pure-torch implementation of the kernel's math on the packed buffers (any head count
 and hidden size, any dtype and device), used to test the integration on CPU.
@@ -29,6 +32,8 @@ from typing import Any
 
 P = 128
 D = 64
+D32 = 32
+HEAD_DIMS = (D32, D)
 BLOCK_LENGTHS = (128, 256, 384, 512)
 PATCHED_ATTR = "_infinity_fused_block"
 _OPS: dict = {}
@@ -40,13 +45,14 @@ def _lnc() -> int:
 
 
 def register_ops() -> dict:
-    """Register ``infinity_neuron::attn_block`` (needs nki and torch-neuronx); idempotent."""
+    """Register ``infinity_neuron::attn_block`` (head dim 64) and ``attn_block_d32`` (head dim 32) (needs nki and
+    torch-neuronx); idempotent."""
     if _OPS:
         return _OPS
     import torch
     from torch_neuronx import nki_op
 
-    from .kernels.attn_block import attn_block_kernel
+    from .kernels.attn_block import attn_block_d32_kernel, attn_block_kernel
 
     # real annotations: nki_op infers the schema from them (no `from __future__ import annotations` here)
     @nki_op("infinity_neuron::attn_block", mutates_args={})
@@ -58,8 +64,34 @@ def register_ops() -> dict:
         kernel = attn_block_kernel[lnc] if lnc > 1 else attn_block_kernel   # callers ensure B % LNC == 0
         return kernel(x, wqk, bqk, wv, bv, wo, bo, g, b, kb, eps)
 
+    @nki_op("infinity_neuron::attn_block_d32", mutates_args={})
+    def attn_block_d32(x: torch.Tensor, wqk: torch.Tensor, bqk: torch.Tensor, wv: torch.Tensor, bv: torch.Tensor,
+                       wo: torch.Tensor, bo: torch.Tensor, g: torch.Tensor, b: torch.Tensor, kb: torch.Tensor,
+                       eps: float) -> torch.Tensor:
+        """attn_block for head dim 32 (wqk / bqk packed with q unscaled; the kernel applies 32 ** -0.5)."""
+        lnc = _lnc()
+        kernel = attn_block_d32_kernel[lnc] if lnc > 1 else attn_block_d32_kernel
+        return kernel(x, wqk, bqk, wv, bv, wo, bo, g, b, kb, eps)
+
     _OPS["attn_block"] = attn_block
+    _OPS["attn_block_d32"] = attn_block_d32
     return _OPS
+
+
+def op_name(head_dim: int) -> str:
+    """Kernel op key for a head dim (64 -> "attn_block", 32 -> "attn_block_d32")."""
+    return "attn_block" if head_dim == D else "attn_block_d32"
+
+
+def pack_scale(head_dim: int) -> float:
+    """Scale folded into Wq / bq at pack time: head_dim ** -0.5 at 64 (exact in bf16), 1.0 at 32 (the d32 kernel
+    scales the fp32 scores itself)."""
+    return 1.0 if head_dim == D32 else float(head_dim) ** -0.5
+
+
+def score_scale(head_dim: int) -> float:
+    """Scale the kernel (and block_ref) applies to the scores: 1.0 at 64 (folded into Wq), 32 ** -0.5 at 32."""
+    return float(head_dim) ** -0.5 if head_dim == D32 else 1.0
 
 
 def _attention_classes() -> tuple:
@@ -96,20 +128,21 @@ def _supported(module: Any, reference: bool) -> bool:
         return True
     import torch
     H = sa.query.weight.shape[1]
-    return (sa.attention_head_size == D and sa.all_head_size == H and H % P == 0
+    return (sa.attention_head_size in HEAD_DIMS and sa.all_head_size == H and H % P == 0
             and sa.query.weight.dtype == torch.bfloat16)
 
 
 def pack_module(module: Any) -> dict:
     """Kernel inputs (torch CPU tensors) from a BertAttention: wqk [H, 2H], wv / wo [H, H] in the weight dtype; bqk
     [128, 2H/128], bv / bo / g / b [128, H] fp32 (attn_block_pack.pack_block; q weight / bias scaled by
-    head_dim ** -0.5). For a hidden size that is not a multiple of 64 * 2 (reference mode only) bqk is [1, 2H]."""
+    pack_scale(head_dim): head_dim ** -0.5, or 1.0 at head dim 32). For a hidden size that is not a multiple of
+    64 * 2 (reference mode only) bqk is [1, 2H]."""
     import torch
 
     from .kernels.attn_block_pack import pack_block
     sa, so = module.self, module.output
     f = lambda t: t.detach().float().cpu().numpy()  # noqa: E731
-    scale = float(sa.attention_head_size) ** -0.5
+    scale = pack_scale(sa.attention_head_size)
     H = sa.query.weight.shape[1]
     if (2 * H) % P:
         import numpy as np
@@ -134,8 +167,9 @@ def unpack_cols(t: Any) -> Any:
     return t.reshape(-1) if t.shape[0] == 1 else t.t().reshape(-1)
 
 
-def block_ref(x, wqk, bqk, wv, bv, wo, bo, g, b, kb, eps, n_heads):
-    """Torch reference of the kernel on the packed inputs. x [B, L, H]; kb [B, L] -> [B, L, H] in x's dtype."""
+def block_ref(x, wqk, bqk, wv, bv, wo, bo, g, b, kb, eps, n_heads, scale=1.0):
+    """Torch reference of the kernel on the packed inputs. x [B, L, H]; kb [B, L] -> [B, L, H] in x's dtype.
+    ``scale`` multiplies the scores (score_scale(head_dim): 1.0 when it is folded into the packed Wq)."""
     import torch
     from .kernels.attn_short import attn_ref_kb
     H = x.shape[-1]
@@ -144,7 +178,7 @@ def block_ref(x, wqk, bqk, wv, bv, wo, bo, g, b, kb, eps, n_heads):
     qk = x.float() @ wqk.float() + bias
     q, k = qk[..., :H].to(dt), qk[..., H:].to(dt)
     v = (x.float() @ wv.float() + bv[0].float()).to(dt)
-    a = attn_ref_kb(q, k, v, kb, n_heads)
+    a = attn_ref_kb(q, k, v, kb, n_heads, scale)
     s = x.float() + a.float() @ wo.float() + bo[0].float()
     return torch.nn.functional.layer_norm(s, (H,), g[0].float(), b[0].float(), eps).to(dt)
 
@@ -173,9 +207,10 @@ def _forward(self, hidden_states, attention_mask=None, encoder_hidden_states=Non
     kb = fa.key_bias(fa.key_valid(attention_mask, B, L, x.device), x.dtype)
     bufs = tuple(getattr(self, "_fb_" + k) for k in _BUF)
     eps = float(self.output.LayerNorm.eps)
+    head_dim = self.self.attention_head_size
     if mode == "reference":
-        return block_ref(x, *bufs, kb, eps, self.self.num_attention_heads), None
-    y = _OPS["attn_block"](x.reshape(B * L, H), *bufs, kb.contiguous(), eps)
+        return block_ref(x, *bufs, kb, eps, self.self.num_attention_heads, score_scale(head_dim)), None
+    y = _OPS[op_name(head_dim)](x.reshape(B * L, H), *bufs, kb.contiguous(), eps)
     return y.view(B, L, H), None
 
 

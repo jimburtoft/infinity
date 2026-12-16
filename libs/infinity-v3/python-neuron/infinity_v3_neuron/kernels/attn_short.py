@@ -80,6 +80,29 @@ keys, added on the TensorEngine so S comes back masked from PSUM and no range_se
   query tile row-tiled, 1 per-head) instead of G range_select + 1 negate; exp reads S straight from PSUM.
   Real scores are |s| << 2^14, so a padding key's exp(s + KB_NEG - max) is exactly 0.0 in fp32. A row with no real
   key must keep key 0 (key_bias does).
+
+Head dim 32 (attn_tt_d32_kernel / attn_tt_kbp_d32_kernel / attn_tt_kba_d32_kernel; no RoPE variant): d is a trace-time
+constant of _body (d in {32, 64}; R = 128 // d heads per 128-column block). Everything above holds with
+"head pair" -> "head block of R = 4 heads":
+  * ROW-TILED QK^T: one TensorE transpose per (block, token tile) of the [128 tok, 128 cols] slice (4 adjacent heads)
+    puts head 4pp + e on partitions 32e..32e+31 of qt2 / kt2. Per query tile, per block, FOUR 32x128 row-tile matmuls
+    (tile_position (32e, 0), tile_size (32, 128), stationary qt2[32e:32e+32, ...], moving kt2[32e:32e+32, pp*L : +L])
+    write s_t[e][:, pp]: four separately allocated PSUM tiles (NCC_IGCA078: a row tile never writes partitions
+    32-127 of a shared 128-partition PSUM tile). kb_accum: one rank-1 bias matmul per tile (ones / kb rows at
+    partitions 0 / 32 / 64 / 96, tile_size (32, 128)) before the data matmuls accumulate.
+  * Score scale 32 ** -0.5 is not a power of two, so q is NOT pre-scaled (q, k are the raw projections). S stays
+    unscaled in PSUM; the scale is applied in fp32 by the exp itself: P = exp(scale*S - scale*max) (activation scale
+    = 32 ** -0.5, bias = -scale*max: the bounds path negates with -scale instead of -1, the key-bias path multiplies
+    the negated max by scale, one [128, R*NP] op). Padding keys: scale*(s + KB_NEG) ~ -5792 -> exp is 0.0.
+  * Head groups (multiple of 4, G | H, G | heads per program; each S row-tile tile (G/4)*SW*4 <= one bank, O G*32*4
+    <= one bank, GT <= 16): H = 12: L 128 G = 12, L 256 / 384 / 512 G = 4; H = 16: L 128 G = 16, L 256 G = 8,
+    L 384 / 512 G = 4. (No multiple of 4 divides the heads per program, e.g. 6 per LNC program of one row: the per-head
+    QK^T path, K = 32, G per the original rule.)
+  * PSUM per query tile: 4 S tiles (1 bank each) + P^T (GT > 8: split into ceil(GT / 8) bank-sized tiles, evicted
+    alternately by Scalar / Vector) + O (1 bank): 6-7 banks; Q^T / K^T transposes per group 1 bank each.
+  * PV is unchanged (contracts over 128 keys; V / O tiles are [128, 32] per head).
+The D = 64 kernels trace the same instruction sequence as before the head-dim generalisation (R = 2: the head-pair
+path, G per the original rule, no extra scale ops).
 """
 
 import os
@@ -98,6 +121,8 @@ except ImportError:  # torch-only environment: only the host helpers and the tor
         return f
 
 D = 64
+D32 = 32
+HEAD_DIMS = (D32, D)
 P = 128
 LMAX = 512
 SEQ_LENS = (128, 256, 384, 512)
@@ -113,6 +138,7 @@ MAX_TILES = 1 << 12    # query tiles (BH * nt) per kernel call; larger batches a
 MASK_MODES = ("bounds", "kb_pertile", "kb_accum")
 KB_FMAX = 512         # moving free size limit of one matmul
 KB_NEG = -32768.0      # padding-key bias in score units: -2 ** 15, exact in bf16 (-30000 is not: it rounds to -29952)
+PT_BLOCKS = PSUM_BANK // (P * 2)   # bf16 [128, 128] P^T blocks per PSUM bank (8)
 
 
 def kernel_assert(condition, error_text):
@@ -120,15 +146,40 @@ def kernel_assert(condition, error_text):
     assert condition, "[NCC_INKI016] Kernel validation exception: %s" % error_text
 
 
-def head_group(bh_per, L, n_heads, rowtile=True):
+def div_ceil(a, b):
+    return (a + b - 1) // b
+
+
+def score_scale(d):
+    """Scale the kernel applies to the scores itself: 1.0 at d = 64 (q arrives pre-scaled by the exact 0.125), else
+    d ** -0.5 applied in fp32 inside the exp (q unscaled)."""
+    return 1.0 if d == D else float(d) ** -0.5
+
+
+def head_group(bh_per, L, n_heads, rowtile=True, d=D):
     """Heads per group: the largest G dividing both ``bh_per`` (heads per program) and ``n_heads`` (so no group
     straddles two rows) with G*L <= 1024 (S fits 2 PSUM banks) and G*64*4 <= 2048 (PV output in one bank; a matmul
     cannot write across banks). Then GT = G*L/128 <= 8 and P^T [128, GT, 128] bf16 fits one bank. With ``rowtile``
-    an even G is preferred (the row-tiled QK^T pairs heads); an odd G selects the per-head QK^T path."""
+    an even G is preferred (the row-tiled QK^T pairs heads); an odd G selects the per-head QK^T path.
+    ``d`` = 32: with ``rowtile`` the largest multiple of R = 4 (the four-head row tiling) with each of the 4 S
+    row-tile tiles in one bank ((G/4)*SW*4 <= 2 KiB), O in one bank (G*32*4 <= 2 KiB) and GT <= 16 (P^T in <= 2
+    bank-sized tiles); if none divides, the per-head rule above (with G*32*4 for O)."""
+    if d == D:
+        fits = [g for g in range(1, GMAX + 1)
+                if bh_per % g == 0 and n_heads % g == 0 and g * L <= S_COLS and g * D * 4 <= PSUM_BANK]
+        even = [g for g in fits if g % 2 == 0]
+        return max(even) if (rowtile and even) else max(fits)
+    R = P // d
+    nt = L // P
+    if rowtile:
+        blocks = [g for g in range(R, PSUM_BANK // (d * 4) + 1, R)
+                  if bh_per % g == 0 and n_heads % g == 0 and (g // R) * _s_width(L) * 4 <= PSUM_BANK
+                  and g * nt <= 2 * PT_BLOCKS]
+        if blocks:
+            return max(blocks)
     fits = [g for g in range(1, GMAX + 1)
-            if bh_per % g == 0 and n_heads % g == 0 and g * L <= S_COLS and g * D * 4 <= PSUM_BANK]
-    even = [g for g in fits if g % 2 == 0]
-    return max(even) if (rowtile and even) else max(fits)
+            if bh_per % g == 0 and n_heads % g == 0 and g * L <= S_COLS and g * d * 4 <= PSUM_BANK]
+    return max(fits)
 
 
 def _s_width(L):
@@ -164,21 +215,24 @@ def _rope_tile(x, c, sw, nt, G, eng):
     return xr
 
 
-def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
+def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds", d=D):
     """Shared kernel body (see the module docstring). Without ``rope``: qa / ka are q / k [n, L, H*D] and v is
     [n, L, H*D] or the fused projection [n, L, 3*H*D]. With ``rope``: qa / ka are the cos / sin tables [n or 1, L, D]
     fp32 and v is the raw fused projection [n, L, 3*H*D] (q / k / v at column 0 / H*D / 2*H*D).
     ``mask`` "bounds": bnd is the packed per-query bounds [128, n*H*nt*2] fp32 (range_select); "kb_pertile" /
     "kb_accum": bnd is the key bias kb [n, L] in v's dtype, added on the TensorEngine (module docstring).
-    The head count H follows from the tensor widths (D = 64 is fixed)."""
+    ``d`` is the head dim (trace-time: 64, or 32 without rope; at 32 q is unscaled and the kernel applies 32 ** -0.5
+    inside the exp). The head count H follows from the tensor widths."""
     kernel_assert(mask in MASK_MODES, "mask must be one of %s" % (MASK_MODES,))
     kbm = mask != "bounds"
     if mask == "kb_pertile":
         rowtile = False
+    kernel_assert(d in HEAD_DIMS, "head dim must be 32 or 64")
+    kernel_assert(d == D or not rope, "the fused rotary embedding needs head dim 64")
     n_rows, L, VW = v.shape
     HD = VW // 3 if rope else qa.shape[-1]
-    kernel_assert(HD % D == 0, "row width must be a multiple of 64")
-    H = HD // D
+    kernel_assert(HD % d == 0, "row width must be a multiple of the head dim")
+    H = HD // d
     kernel_assert(H in HEAD_COUNTS, "heads per row must be 12 or 16")
     kernel_assert(L % P == 0 and L <= LMAX, "needs L % 128 == 0 and L <= 512")
     if rope:
@@ -194,7 +248,8 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
                       "q / k must be [n, L, H*64]")
         kernel_assert(VW in (HD, 3 * HD), "v must be [n, L, H*64] or qkv [n, L, 3*H*64]")
     voff = VW - HD    # v is the last H*D columns of either layout
-    d = D
+    R = P // d        # heads per 128-column block of the row-tiled QK^T (2 at d = 64, 4 at d = 32)
+    qks = score_scale(d)
     BH = n_rows * H
     nt = L // P
     if kbm:
@@ -213,16 +268,16 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
         prg = 0
     kernel_assert(BH % n_prg == 0, "n*H must divide the launch grid")
     bh_per = BH // n_prg
-    G = head_group(bh_per, L, H, rowtile)
+    G = head_group(bh_per, L, H, rowtile, d)
     NG = bh_per // G
     GL = G * L        # columns of Q^T / K^T / P per group
     GT = G * nt       # (head, 128-token tile) pairs per group
     GD = G * d
     CG = max(1, BND_COLS // GT)   # groups per bounds load
     half = GT // 2
-    rt = bool(rowtile) and G % 2 == 0
-    NP = G // 2       # head pairs per group
-    NB = NP * nt      # (pair, 128-token block) column blocks of qt2 / kt2
+    rt = bool(rowtile) and G % R == 0
+    NP = G // R       # head blocks per group (pairs at d = 64, quads at d = 32)
+    NB = NP * nt      # (block, 128-token tile) column blocks of qt2 / kt2
     SW = _s_width(L)
     kernel_assert(SW == L or (L <= SW and SW * 4 == PSUM_BANK), "each head's S row must stay inside one PSUM bank")
     # rotary tables: shared tables load once per program; per-row tables by the first group of each row (programs
@@ -231,8 +286,8 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
     kacc = kbm and rt  # kb_accum: rank-1 bias matmuls into the row-tiled S halves
 
     if kacc:
-        # rows 0 and 64 of `ones` / `kbt` are the stationary / moving operands of the bias matmuls of the two row
-        # tiles (a row-tiled matmul reads its operands at SBUF partition tile_position[0])
+        # rows e*d (0 / 64, or 0 / 32 / 64 / 96) of `ones` / `kbt` are the stationary / moving operands of the bias
+        # matmuls of the R row tiles (a row-tiled matmul reads its operands at SBUF partition tile_position[0])
         ones = nl.ndarray((P, P), dtype=v.dtype, buffer=nl.sbuf)
         nisa.memset(dst=ones[...], value=1.0)
     kbt = None
@@ -245,10 +300,10 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
         r, h0 = bh0 // H, bh0 % H
         new_row = gi == 0 or (gi * G) % H == 0 or bh_per % H != 0   # trace-time: first group of a row
 
-        # kb_accum: key bias of row r, replicated over the NP head pairs (stride-0 read), at partitions 0 and 64
+        # kb_accum: key bias of row r, replicated over the NP head blocks (stride-0 read), at partitions e*d
         if kacc and new_row:
             kbt = nl.ndarray((P, NP, L), dtype=v.dtype, buffer=nl.sbuf)   # fresh per row: no WAR on the old row
-            for e in range(2):
+            for e in range(R):
                 nisa.dma_copy(dst=kbt[e * d:e * d + 1, :, :], src=bnd.ap([[L, 1], [0, NP], [1, L]], offset=r * L))
 
         # ---- bounds [128, ng*GT*2] once per CG groups: one contiguous run per partition ----
@@ -291,23 +346,23 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
 
         # ---- Q^T / K^T ----
         if rt:
-            # head-pair layout: qt2[e*64 + c, pp*L + i] = q[head 2pp + e, token i, dim c]
+            # head-block layout: qt2[e*d + c, pp*L + i] = q[head R*pp + e, token i, dim c]
             qt2_ps = nl.ndarray((P, NB, P), dtype=v.dtype, buffer=nl.psum)
             kt2_ps = nl.ndarray((P, NB, P), dtype=v.dtype, buffer=nl.psum)
             for pp in range(NP):
                 for kb in range(nt):
-                    j = pp * nt + kb  # column block j*128 of qt2 = token block kb of head pair pp
-                    nisa.nc_transpose(dst=qt2_ps[:, j, :], data=qtok[:, kb, pp * 2 * d:(pp + 1) * 2 * d],
+                    j = pp * nt + kb  # column block j*128 of qt2 = token block kb of head block pp
+                    nisa.nc_transpose(dst=qt2_ps[:, j, :], data=qtok[:, kb, pp * P:(pp + 1) * P],
                                       engine=nisa.engine.tensor)
-                    nisa.nc_transpose(dst=kt2_ps[:, j, :], data=ktok[:, kb, pp * 2 * d:(pp + 1) * 2 * d],
+                    nisa.nc_transpose(dst=kt2_ps[:, j, :], data=ktok[:, kb, pp * P:(pp + 1) * P],
                                       engine=nisa.engine.tensor)
             qt2 = nl.ndarray((P, NP * L), dtype=v.dtype, buffer=nl.sbuf)
             kt2 = nl.ndarray((P, NP * L), dtype=v.dtype, buffer=nl.sbuf)
             nisa.tensor_copy(dst=qt2[...], src=qt2_ps[...], engine=nisa.engine.scalar)
             nisa.tensor_copy(dst=kt2[...], src=kt2_ps[...], engine=nisa.engine.vector)
         else:
-            # per-head layout: qt[c, hl*L + i] = q[head hl, token i, dim c]. kb_pertile adds contraction row 64:
-            # qt[64, :] = 1.0, kt[64, hl*L + j] = kb[r, j] (K = 65)
+            # per-head layout: qt[c, hl*L + i] = q[head hl, token i, dim c]. kb_pertile adds contraction row d:
+            # qt[d, :] = 1.0, kt[d, hl*L + j] = kb[r, j] (K = d + 1)
             KA = d + 1 if kbm else d
             qt_ps = nl.ndarray((d, GT, P), dtype=v.dtype, buffer=nl.psum)
             kt_ps = nl.ndarray((d, GT, P), dtype=v.dtype, buffer=nl.psum)
@@ -335,12 +390,13 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
         for t in range(nt):
             q0 = t * P
             if rt:
-                s_ev = nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum)
-                s_od = nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum)
+                # one separately allocated PSUM tile per row tile e (head R*pp + e of every block pp)
+                s_t = [nl.ndarray((P, NP, SW), dtype=nl.float32, buffer=nl.psum) for _ in range(R)]
                 if kacc:
                     # S = kb (rank-1, overwrite) then += Q K^T (row tiles accumulate). One bias matmul covers all NP
-                    # pairs of a half when they are contiguous (SW == L, NP*L <= 512 moving columns), else per pair.
-                    for e, s_h in ((0, s_ev), (1, s_od)):
+                    # blocks of a tile when they are contiguous (SW == L, NP*L <= 512 moving columns), else per block.
+                    for e in range(R):
+                        s_h = s_t[e]
                         if SW == L and NP * L <= KB_FMAX:
                             dsts = [(s_h[:, :, 0:L].flatten_dims(1, 2), kbt[e * d:e * d + 1, :, :].flatten_dims(1, 2))]
                         else:
@@ -350,15 +406,13 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
                                            tile_position=(e * d, 0), tile_size=(32, P), accumulate=False)
                 for pp in range(NP):
                     c0 = pp * L
-                    nisa.nc_matmul(dst=s_ev[:, pp, 0:L], stationary=qt2[0:d, c0 + q0:c0 + q0 + P],
-                                   moving=kt2[0:d, c0:c0 + L], tile_position=(0, 0), tile_size=(d, P),
-                                   accumulate=kacc)
-                    nisa.nc_matmul(dst=s_od[:, pp, 0:L], stationary=qt2[d:P, c0 + q0:c0 + q0 + P],
-                                   moving=kt2[d:P, c0:c0 + L], tile_position=(d, 0), tile_size=(d, P),
-                                   accumulate=kacc)
+                    for e in range(R):
+                        nisa.nc_matmul(dst=s_t[e][:, pp, 0:L], stationary=qt2[e * d:(e + 1) * d, c0 + q0:c0 + q0 + P],
+                                       moving=kt2[e * d:(e + 1) * d, c0:c0 + L], tile_position=(e * d, 0),
+                                       tile_size=(d, P), accumulate=kacc)
 
                 def s_of(hl):
-                    return (s_ev if hl % 2 == 0 else s_od)[:, hl // 2, 0:L]
+                    return s_t[hl % R][:, hl // R, 0:L]
             else:
                 s_ps = nl.ndarray((P, G, SW), dtype=nl.float32, buffer=nl.psum)
                 for hl in range(G):
@@ -371,16 +425,22 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
 
             if kbm:
                 # S is already masked: negated row max straight from PSUM, one tensor_reduce per S tile
-                nmax = nl.ndarray((P, 2, NP), dtype=nl.float32, buffer=nl.sbuf) if rt else \
+                nmax = nl.ndarray((P, R, NP), dtype=nl.float32, buffer=nl.sbuf) if rt else \
                     nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
                 if rt:
-                    nisa.tensor_reduce(dst=nmax[:, 0, :], op=nl.maximum, data=s_ev[:, :, 0:L], axis=2, negate=True)
-                    nisa.tensor_reduce(dst=nmax[:, 1, :], op=nl.maximum, data=s_od[:, :, 0:L], axis=2, negate=True)
+                    for e in range(R):
+                        nisa.tensor_reduce(dst=nmax[:, e, :], op=nl.maximum, data=s_t[e][:, :, 0:L], axis=2,
+                                           negate=True)
                 else:
                     nisa.tensor_reduce(dst=nmax[...], op=nl.maximum, data=s_ps[:, :, 0:L], axis=2, negate=True)
+                if qks != 1.0:
+                    # exp(qks*S - qks*max): bias = qks * (-max), fp32
+                    nmx = nmax
+                    nmax = nl.ndarray(nmx.shape, dtype=nl.float32, buffer=nl.sbuf)
+                    nisa.tensor_scalar(dst=nmax[...], data=nmx[...], op0=nl.multiply, operand0=qks)
 
                 def nb_of(hl):
-                    return nmax[:, hl % 2, hl // 2:hl // 2 + 1] if rt else nmax[:, hl:hl + 1]
+                    return nmax[:, hl % R, hl // R:hl // R + 1] if rt else nmax[:, hl:hl + 1]
 
                 def sx_of(hl):
                     return s_of(hl)
@@ -398,7 +458,7 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
                         reduce_cmd=nisa.reduce_cmd.reset_reduce, range_start=0, on_false_value=_FP32_MIN,
                     )
                 nmax = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=nmax[...], data=rmax[...], op0=nl.multiply, operand0=-1.0)
+                nisa.tensor_scalar(dst=nmax[...], data=rmax[...], op0=nl.multiply, operand0=-qks)   # -qks * max
 
                 def nb_of(hl):
                     return nmax[:, hl:hl + 1]
@@ -406,28 +466,48 @@ def _body(qa, ka, v, bnd, rowtile=True, rope=False, mask="bounds"):
                 def sx_of(hl):
                     return sc[:, hl, :]
 
-            # P = exp(S - max) in bf16, fp32 row sums fused
+            # P = exp(qks*S - qks*max) in bf16, fp32 row sums fused (qks = 1 at d = 64: no scale operand)
             p_sb = nl.ndarray((P, G, L), dtype=v.dtype, buffer=nl.sbuf)
             rsum = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.sbuf)
             for hl in range(G):
-                nisa.activation(dst=p_sb[:, hl, :], op=nl.exp, data=sx_of(hl), bias=nb_of(hl),
-                                reduce_op=nl.add, reduce_res=rsum[:, hl:hl + 1],
-                                reduce_cmd=nisa.reduce_cmd.reset_reduce)
+                if qks != 1.0:
+                    nisa.activation(dst=p_sb[:, hl, :], op=nl.exp, data=sx_of(hl), bias=nb_of(hl), scale=qks,
+                                    reduce_op=nl.add, reduce_res=rsum[:, hl:hl + 1],
+                                    reduce_cmd=nisa.reduce_cmd.reset_reduce)
+                else:
+                    nisa.activation(dst=p_sb[:, hl, :], op=nl.exp, data=sx_of(hl), bias=nb_of(hl),
+                                    reduce_op=nl.add, reduce_res=rsum[:, hl:hl + 1],
+                                    reduce_cmd=nisa.reduce_cmd.reset_reduce)
 
-            # P^T on the PE: pt[j, hl*nt + b, i] = P[i, hl, 128 b + j]; one bf16 PSUM bank for all GT blocks
-            pt_ps = nl.ndarray((P, GT, P), dtype=v.dtype, buffer=nl.psum)
-            for hl in range(G):
-                for kb in range(nt):
-                    nisa.nc_transpose(dst=pt_ps[:, hl * nt + kb, :], data=p_sb[:, hl, kb * P:(kb + 1) * P],
-                                      engine=nisa.engine.tensor)
             pt = nl.ndarray((P, GT, P), dtype=v.dtype, buffer=nl.sbuf)
-            if half > 0:
-                nisa.tensor_copy(dst=pt[:, 0:half, :], src=pt_ps[:, 0:half, :], engine=nisa.engine.scalar)
-                nisa.tensor_copy(dst=pt[:, half:GT, :], src=pt_ps[:, half:GT, :], engine=nisa.engine.vector)
+            if GT <= PT_BLOCKS:
+                # P^T on the PE: pt[j, hl*nt + b, i] = P[i, hl, 128 b + j]; one bf16 PSUM bank for all GT blocks
+                pt_ps = nl.ndarray((P, GT, P), dtype=v.dtype, buffer=nl.psum)
+                for hl in range(G):
+                    for kb in range(nt):
+                        nisa.nc_transpose(dst=pt_ps[:, hl * nt + kb, :], data=p_sb[:, hl, kb * P:(kb + 1) * P],
+                                          engine=nisa.engine.tensor)
+                if half > 0:
+                    nisa.tensor_copy(dst=pt[:, 0:half, :], src=pt_ps[:, 0:half, :], engine=nisa.engine.scalar)
+                    nisa.tensor_copy(dst=pt[:, half:GT, :], src=pt_ps[:, half:GT, :], engine=nisa.engine.vector)
+                else:
+                    nisa.tensor_copy(dst=pt[...], src=pt_ps[...], engine=nisa.engine.vector)
             else:
-                nisa.tensor_copy(dst=pt[...], src=pt_ps[...], engine=nisa.engine.vector)
+                # d = 32 with GT > 8: one bank-sized P^T PSUM tile reused for each chunk of 8 blocks (chunk c + 1's
+                # transposes wait for chunk c's eviction; keeps the query tile at 4 S + 1 P^T + 1 O = 6 banks),
+                # evictions alternate Scalar / Vector
+                pt_ps = nl.ndarray((P, PT_BLOCKS, P), dtype=v.dtype, buffer=nl.psum)
+                for pc in range(div_ceil(GT, PT_BLOCKS)):
+                    b0 = pc * PT_BLOCKS
+                    nbk = min(PT_BLOCKS, GT - b0)
+                    for j in range(nbk):
+                        hl, kb = (b0 + j) // nt, (b0 + j) % nt
+                        nisa.nc_transpose(dst=pt_ps[:, j, :], data=p_sb[:, hl, kb * P:(kb + 1) * P],
+                                          engine=nisa.engine.tensor)
+                    eng = nisa.engine.scalar if pc % 2 == 0 else nisa.engine.vector
+                    nisa.tensor_copy(dst=pt[:, b0:b0 + nbk, :], src=pt_ps[:, 0:nbk, :], engine=eng)
 
-            # O = P V, accumulated over key tiles: PSUM [128, G, 64] fp32 (1 bank)
+            # O = P V, accumulated over key tiles: PSUM [128, G, d] fp32 (1 bank)
             o_ps = nl.ndarray((P, G, d), dtype=nl.float32, buffer=nl.psum)
             for hl in range(G):
                 for kb in range(nt):
@@ -485,9 +565,31 @@ def attn_ttr_kba_kernel(cos, sin, qkv, kb):
     return _body(cos, sin, qkv, kb, rope=True, mask="kb_accum")
 
 
+@_jit
+def attn_tt_d32_kernel(q, k, v, bnd):
+    """attn_tt_kernel for head dim 32: q, k [n, L, H*32] bf16 UNSCALED (the kernel applies 32 ** -0.5 in fp32 inside
+    the exp); v [n, L, H*32] or qkv [n, L, 3*H*32]; bnd as attn_tt_kernel. Four-head row-tiled QK^T. Returns
+    o [n*L, H*32] bf16."""
+    return _body(q, k, v, bnd, d=D32)
+
+
+@_jit
+def attn_tt_kbp_d32_kernel(q, k, v, kb):
+    """attn_tt_d32_kernel with key-bias masking, per-head K = 33 QK^T ("kb_pertile"); kb [n, L] bf16."""
+    return _body(q, k, v, kb, mask="kb_pertile", d=D32)
+
+
+@_jit
+def attn_tt_kba_d32_kernel(q, k, v, kb):
+    """attn_tt_d32_kernel with key-bias masking, four-head row-tiled QK^T + rank-1 bias accumulate ("kb_accum")."""
+    return _body(q, k, v, kb, mask="kb_accum", d=D32)
+
+
 KERNELS = {("tt", "bounds"): attn_tt_kernel, ("ttr", "bounds"): attn_ttr_kernel,
            ("tt", "kb_pertile"): attn_tt_kbp_kernel, ("tt", "kb_accum"): attn_tt_kba_kernel,
-           ("ttr", "kb_pertile"): attn_ttr_kbp_kernel, ("ttr", "kb_accum"): attn_ttr_kba_kernel}
+           ("ttr", "kb_pertile"): attn_ttr_kbp_kernel, ("ttr", "kb_accum"): attn_ttr_kba_kernel,
+           ("tt32", "bounds"): attn_tt_d32_kernel, ("tt32", "kb_pertile"): attn_tt_kbp_d32_kernel,
+           ("tt32", "kb_accum"): attn_tt_kba_d32_kernel}
 
 
 # ------------------------------------------------------------------------------------------------ host helpers
@@ -571,9 +673,9 @@ def key_bias(key_valid, dtype=None):
     return kb.to(torch.bfloat16 if dtype is None else dtype)
 
 
-def supported(n_heads, head_dim, seq_len):
-    """Whether the kernel handles this attention shape."""
-    return head_dim == D and n_heads in HEAD_COUNTS and seq_len in SEQ_LENS
+def supported(n_heads, head_dim, seq_len, rope=False):
+    """Whether the kernel handles this attention shape (head dim 64, or 32 without the fused rotary embedding)."""
+    return (head_dim == D or (head_dim == D32 and not rope)) and n_heads in HEAD_COUNTS and seq_len in SEQ_LENS
 
 
 # ------------------------------------------------------------------------------------------------ torch reference
@@ -595,10 +697,10 @@ def rope_ref(qkv, cos, sin, n_heads, scale=QSCALE):
     return q.reshape(n, L, -1), k.reshape(n, L, -1)
 
 
-def attn_ref(q, k, v, lo, hi, n_heads):
-    """Torch reference of attn_tt on token-major tensors, any head count and head dim. q (pre-scaled), k, v
-    [n, L, H*Dh]; lo / hi [n, L] per-query key bounds shared by every head. fp32 scores and softmax; returns
-    [n, L, H*Dh] in v's dtype."""
+def attn_ref(q, k, v, lo, hi, n_heads, scale=1.0):
+    """Torch reference of attn_tt on token-major tensors, any head count and head dim. q (pre-scaled, or unscaled with
+    ``scale`` = the score scale, as the head-dim-32 kernel takes it), k, v [n, L, H*Dh]; lo / hi [n, L] per-query key
+    bounds shared by every head. fp32 scores (times ``scale``) and softmax; returns [n, L, H*Dh] in v's dtype."""
     import torch
     n, L = q.shape[0], q.shape[1]
     hd = q.shape[-1] // n_heads
@@ -607,6 +709,8 @@ def attn_ref(q, k, v, lo, hi, n_heads):
         return x.reshape(n, L, n_heads, hd).transpose(1, 2).float()
 
     s = torch.matmul(hm(q), hm(k).transpose(-1, -2))
+    if scale != 1.0:
+        s = s * scale
     j = torch.arange(L, device=q.device, dtype=torch.float32)[None, None, None, :]
     allowed = (j >= lo[:, None, :, None]) & (j < hi[:, None, :, None])
     s = s.masked_fill(~allowed, float("-inf"))
@@ -614,8 +718,9 @@ def attn_ref(q, k, v, lo, hi, n_heads):
     return o.transpose(1, 2).reshape(n, L, n_heads * hd).to(v.dtype)
 
 
-def attn_ref_kb(q, k, v, kb, n_heads):
-    """Torch reference of the key-bias variants: as attn_ref with s += kb[r, j] ([n, L], key_bias) instead of bounds."""
+def attn_ref_kb(q, k, v, kb, n_heads, scale=1.0):
+    """Torch reference of the key-bias variants: as attn_ref with s += kb[r, j] ([n, L], key_bias) instead of bounds
+    (scale multiplies q k^T + kb: the kernel's order; padding keys stay at ~scale*KB_NEG -> exp = 0)."""
     import torch
     n, L = q.shape[0], q.shape[1]
     hd = q.shape[-1] // n_heads
@@ -624,6 +729,8 @@ def attn_ref_kb(q, k, v, kb, n_heads):
         return x.reshape(n, L, n_heads, hd).transpose(1, 2).float()
 
     s = torch.matmul(hm(q), hm(k).transpose(-1, -2)) + kb.float()[:, None, None, :]
+    if scale != 1.0:
+        s = s * scale
     o = torch.matmul(torch.softmax(s, -1), hm(v))
     return o.transpose(1, 2).reshape(n, L, n_heads * hd).to(v.dtype)
 
@@ -646,8 +753,9 @@ _OP_SUFFIX = {"bounds": "", "kb_pertile": "_kbp", "kb_accum": "_kba"}
 
 def register_ops():
     """Register the kernels as torch custom ops: ``infinity_neuron::attn_tt`` / ``attn_ttr`` (bounds) and
-    ``attn_tt_kbp`` / ``attn_ttr_kbp`` / ``attn_tt_kba`` / ``attn_ttr_kba`` (key-bias variants); keys of the returned
-    dict are "tt", "ttr", "tt_kbp", ... Needs nki and torch-neuronx; idempotent. Call it before tracing (not inside a
+    ``attn_tt_kbp`` / ``attn_ttr_kbp`` / ``attn_tt_kba`` / ``attn_ttr_kba`` (key-bias variants), and the head-dim-32
+    ``attn_tt32`` / ``attn_tt32_kbp`` / ``attn_tt32_kba``; keys of the returned dict are "tt", "ttr", "tt_kbp", ...,
+    "tt32", "tt32_kbp", "tt32_kba". Needs nki and torch-neuronx; idempotent. Call it before tracing (not inside a
     compiled region)."""
     if _OPS:
         return _OPS
@@ -664,12 +772,12 @@ def register_ops():
         return (lnc,) if (lnc > 1 and bh % lnc == 0) else ()
 
     # nki_op infers the op schema from real annotations: this module must not use `from __future__ import annotations`
-    def make_tt(fwd, name):
+    def make_tt(fwd, name, d=D):
         @nki_op("infinity_neuron::" + name, mutates_args={})
         def attn_tt_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bnd: torch.Tensor) -> torch.Tensor:
-            """q, k [n, L, H*64] bf16 (q pre-scaled); v [n, L, H*64] or qkv [n, L, 3*H*64]; bnd fp32 bounds or kb
-            [n, L] bf16. -> [n*L, H*64]."""
-            return fwd[grid(q.shape[0] * (q.shape[-1] // D))](q, k, v, bnd)
+            """q, k [n, L, H*d] bf16 (q pre-scaled at d = 64, unscaled at d = 32); v [n, L, H*d] or qkv
+            [n, L, 3*H*d]; bnd fp32 bounds or kb [n, L] bf16. -> [n*L, H*d]."""
+            return fwd[grid(q.shape[0] * (q.shape[-1] // d))](q, k, v, bnd)
         return attn_tt_op
 
     def make_ttr(fwd, name):
@@ -682,7 +790,10 @@ def register_ops():
 
     for (kind, mode), fwd in wrapped.items():
         name = "attn_" + kind + _OP_SUFFIX[mode]
-        _OPS[kind + _OP_SUFFIX[mode]] = (make_tt if kind == "tt" else make_ttr)(fwd, name)
+        if kind == "ttr":
+            _OPS[kind + _OP_SUFFIX[mode]] = make_ttr(fwd, name)
+        else:
+            _OPS[kind + _OP_SUFFIX[mode]] = make_tt(fwd, name, D32 if kind == "tt32" else D)
     return _OPS
 
 
@@ -692,11 +803,20 @@ def _row_chunks(n, L, n_heads):
     return [(s, min(s + rows, n)) for s in range(0, n, rows)]
 
 
+def _tt_kind(q, n_heads):
+    """"tt" (head dim 64) or "tt32" (head dim 32) from q's width."""
+    hd = q.shape[-1] // n_heads
+    if hd not in HEAD_DIMS:
+        raise ValueError("attn_tt supports head dim 32 or 64, got %d" % hd)
+    return "tt" if hd == D else "tt32"
+
+
 def attn_tt(q, k, v, lo, hi, n_heads):
-    """Token-major attention through the kernel. q (pre-scaled by 0.125), k [n, L, H*64] bf16; v [n, L, H*64] or
-    the fused projection [n, L, 3*H*64]; lo / hi [n, L] per-query bounds (row_bounds). Returns [n, L, H*64] bf16."""
+    """Token-major attention through the kernel. q, k [n, L, H*d] bf16 (d = 64: q pre-scaled by 0.125; d = 32: q
+    unscaled, the kernel applies 32 ** -0.5); v [n, L, H*d] or the fused projection [n, L, 3*H*d]; lo / hi [n, L]
+    per-query bounds (row_bounds). Returns [n, L, H*d] bf16."""
     import torch
-    op = register_ops()["tt"]
+    op = register_ops()[_tt_kind(q, n_heads)]
     n, L = q.shape[0], q.shape[1]
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     parts = [op(q[s:e], k[s:e], v[s:e], pack_row_bounds(lo[s:e], hi[s:e], n_heads))
@@ -723,9 +843,9 @@ def attn_ttr(qkv, cos, sin, lo, hi, n_heads):
 
 def attn_tt_kb(q, k, v, kb, n_heads, mode="kb_accum"):
     """attn_tt with key-bias masking (global / key-padding attention). kb [n, L] (key_bias; cast to v's dtype);
-    mode "kb_pertile" or "kb_accum". Returns [n, L, H*64] bf16."""
+    mode "kb_pertile" or "kb_accum"; head dim 64 (q pre-scaled) or 32 (q unscaled). Returns [n, L, H*d] bf16."""
     import torch
-    op = register_ops()["tt" + _OP_SUFFIX[mode]]
+    op = register_ops()[_tt_kind(q, n_heads) + _OP_SUFFIX[mode]]
     n, L = q.shape[0], q.shape[1]
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     kb = kb.to(v.dtype).contiguous()

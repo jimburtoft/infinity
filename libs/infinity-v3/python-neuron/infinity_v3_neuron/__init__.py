@@ -103,6 +103,11 @@ class Placement:
         env = {"NEURON_RT_VISIBLE_CORES": self.visible_cores}
         if self.lnc is not None:
             env["NEURON_LOGICAL_NC_CONFIG"] = str(self.lnc)
+        # The runtime's low-latency completion thread spins about one host core per replica; with one replica per
+        # NeuronCore that starves the router's tokenizer / HTTP threads. Off by default (an explicit setting in the
+        # router's environment wins).
+        env.setdefault("NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION",
+                       os.environ.get("NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION", "0"))
         return env
 
     @staticmethod

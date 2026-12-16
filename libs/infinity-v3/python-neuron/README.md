@@ -13,6 +13,9 @@ placement, process layout and the backend contract in one place.
   with `NEURON_RT_VISIBLE_CORES` (and `NEURON_LOGICAL_NC_CONFIG` when `lnc` is set) before the child starts. The
   router process never initializes the Neuron runtime. Replicas own `cores_per_replica` consecutive cores, so
   tensor-parallel models can take 2, 4, 8 or more cores per replica.
+- **Host CPU.** Replica children run with `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0` (unless the router's
+  environment sets it): the runtime's spinning completion thread otherwise takes about one host core per replica,
+  which at one replica per NeuronCore starves tokenization and HTTP (bge-base at 128 tokens: +22 % throughput).
 - **Discovery.** `capabilities` counts logical cores with `neuron-ls`, which does not initialize the runtime.
 - **Executor selection.** `create_executor` picks the executor from `--python-config` `"model"` or by asking each
   registered executor whether it recognizes the checkpoint, then constructs it inside the pinned child with
@@ -91,10 +94,12 @@ the largest batch bucket compiled for that length; each chunk is padded to the n
 | `cc_flags` | `-O1` for ModernBERT, else none | Extra `neuronx-cc` flags for this replica's graphs (appended to `NEURON_CC_FLAGS`) |
 | `warmup_tokens` | `false` | Also compile the token-embedding variant at startup |
 | `allow_any_arch` | `false` | Accept a native transformers `model_type` outside the allowlist |
-| `fused_attention` | `true` | Run self-attention through the fused NKI kernel (`infinity_v3_neuron.fused_attention`): BERT / RoBERTa / XLM-RoBERTa / ModernBERT with 12 or 16 heads of 64, `bfloat16`, sequence buckets 128 / 256 / 384 / 512 (other shapes keep the transformers attention) |
+| `fused_attention` | `true` | Run self-attention through the fused NKI kernel (`infinity_v3_neuron.fused_attention`): BERT / RoBERTa / XLM-RoBERTa / ModernBERT with 12 or 16 heads of 64 (BERT-family also 12 or 16 heads of 32), `bfloat16`, sequence buckets 128 / 256 / 384 / 512 (other shapes keep the transformers attention) |
 | `fused_layernorm` | `true` | BERT / RoBERTa / XLM-RoBERTa: the two post-LayerNorms per layer (`LayerNorm(dense(h) + input)`) run the residual add and LayerNorm as one NKI kernel with fp32 statistics |
 | `fused_block` | `true` | BERT / RoBERTa / XLM-RoBERTa: the whole attention block (q / k / v projections, key-padding masked attention, output projection, residual, LayerNorm) as one NKI kernel (`infinity_v3_neuron.fused_block`): head dim 64, hidden % 128 == 0, `bfloat16`, sequence buckets 128 / 256 / 384 / 512. Supersedes `fused_attention` and the attention-output `res_ln` where it runs |
 | `fused_mlp` | `true` | BERT / RoBERTa / XLM-RoBERTa: the MLP (intermediate dense + exact or tanh GELU + output dense + residual + LayerNorm) as one NKI kernel (`infinity_v3_neuron.fused_mlp`), rows % 128 == 0, `bfloat16`. Supersedes the MLP-output `res_ln` where it runs |
+| `fused_mb_block` | `true` | ModernBERT: the attention half of each encoder layer (pre-LayerNorm without bias, fused `Wqkv`, RoPE, global key-padding or sliding-window attention, `Wo`, residual) as one NKI kernel (`infinity_v3_neuron.fused_modernbert`, `kernels/mb_block.py`): head dim 64, even head count, `bfloat16`, sequence buckets 128 / 256 / 384 / 512, batch % LNC == 0 (other shapes keep the per-op path). Supersedes `fused_attention` on the layers it runs |
+| `fused_mb_mlp` | `true` | ModernBERT: the MLP half (pre-LayerNorm without bias, gated `Wi`, exact GELU, `Wo`, residual) as one NKI kernel (`kernels/mb_mlp.py`), rows % (128 * LNC) == 0, `bfloat16` |
 | `compile` | `true` | `false` runs eagerly on CPU (tests only) |
 
 Limits:
