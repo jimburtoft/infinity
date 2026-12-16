@@ -1,4 +1,4 @@
-# source: gte_encoder_neuron_kernels/build/torch-neuron/attn_block_kernel.py (jburtoft/gte-encoder-neuron-kernels,
+# source: build/torch-neuron/attn_block_kernel.py (https://huggingface.co/kernels/jburtoft/gte-encoder-neuron-kernels,
 #   Apache-2.0, same author); modified: RoPE optional (rope=False: natural head layout, no lane permutation, no rotary
 #   work); key-padding bias for rope=False via the row-tiled head-pair QK^T + rank-1 bias matmul of attn_short.py
 #   ("kb_accum", same author); L <= 512 only; no LNC query split; per-head S stride padded to a PSUM bank at L = 384;

@@ -15,7 +15,7 @@ placement, process layout and the backend contract in one place.
   tensor-parallel models can take 2, 4, 8 or more cores per replica.
 - **Host CPU.** Replica children run with `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0` (unless the router's
   environment sets it): the runtime's spinning completion thread otherwise takes about one host core per replica,
-  which at one replica per NeuronCore starves tokenization and HTTP (bge-base at 128 tokens: +22 % throughput).
+  which at one replica per NeuronCore starves tokenization and HTTP.
 - **Discovery.** `capabilities` counts logical cores with `neuron-ls`, which does not initialize the runtime.
 - **Executor selection.** `create_executor` picks the executor from `--python-config` `"model"` or by asking each
   registered executor whether it recognizes the checkpoint, then constructs it inside the pinned child with
@@ -105,7 +105,7 @@ the largest batch bucket compiled for that length; each chunk is padded to the n
 Limits:
 
 - **Static shapes.** Warmup compiles every bucket shape (24 with the defaults and a 512-token input cap). Each one is a
-  separate neuronx-cc compile: seconds to a minute for small models, minutes for large ones. Shrink the grid with
+  separate neuronx-cc compile, so warmup takes a while on first start. Shrink the grid with
   `seq_buckets` / `batch_buckets` when warmup is too slow. Compiled graphs are cached across restarts by the
   Neuron compile cache.
 - **Token embeddings** (raw / multi-vector outputs) use a separate token-level graph. It is not compiled at warmup
@@ -117,23 +117,23 @@ Limits:
 Validated on a trn2.3xlarge (Neuron SDK 2.34 DLAMI, torch-neuronx 2.14.3.1, transformers 5.24.1, LNC=1, 8 replicas)
 through the router (`/embeddings`, `/rerank`), against CPU fp32 transformers on 64 texts of 3-120 words:
 
-| Checkpoint | Architecture | Route | dtype | Agreement with CPU fp32 | Cold warmup (1 replica) |
-|---|---|---|---|---|---|
-| `BAAI/bge-small-en-v1.5` | BERT, CLS pooling | embed | float32 | cosine 1.0000000 (min), max abs 2e-7 | 540 s |
-| `BAAI/bge-small-en-v1.5` | BERT, CLS pooling | embed | bfloat16 | cosine >= 0.99995 | 560 s |
-| `sentence-transformers/all-MiniLM-L6-v2` | BERT, mean pooling | embed | bfloat16 | cosine >= 0.99994 | 200 s |
-| `intfloat/multilingual-e5-small` | BERT (multilingual), mean pooling | embed | bfloat16 | cosine >= 0.99998 | 560 s |
-| `BAAI/bge-reranker-base` | XLM-RoBERTa, sequence classification | rerank | bfloat16 | raw score max abs 0.064 (scores ~ -10..10), top-10 order identical, Spearman 0.9994 | 941 s |
-| `sentence-transformers/msmarco-distilbert-base-v4` | DistilBERT, mean pooling | embed | bfloat16 | cosine >= 0.99989 | 410 s |
-| `sentence-transformers/all-distilroberta-v1` | RoBERTa, mean pooling | embed | bfloat16 | cosine >= 0.99992 | 1,241 s |
-| `Alibaba-NLP/gte-modernbert-base` | ModernBERT, CLS pooling (compiled at `-O1`, the default for ModernBERT) | embed | bfloat16 | cosine >= 0.99977 | about 1,100 s |
-| `cross-encoder/ms-marco-electra-base` | ELECTRA, sequence classification | rerank | bfloat16 | top-10 order identical, Spearman 0.9998 | 521 s |
-| `cross-encoder/ms-marco-MiniLM-L6-v2` | BERT, sequence classification | rerank | bfloat16 | top-10 order identical, Spearman 0.9998 | 320 s |
+| Checkpoint | Architecture | Route | dtype | Agreement with CPU fp32 |
+|---|---|---|---|---|
+| `BAAI/bge-small-en-v1.5` | BERT, CLS pooling | embed | float32 | cosine 1.0000000 (min), max abs 2e-7 |
+| `BAAI/bge-small-en-v1.5` | BERT, CLS pooling | embed | bfloat16 | cosine >= 0.99995 |
+| `sentence-transformers/all-MiniLM-L6-v2` | BERT, mean pooling | embed | bfloat16 | cosine >= 0.99994 |
+| `intfloat/multilingual-e5-small` | BERT (multilingual), mean pooling | embed | bfloat16 | cosine >= 0.99998 |
+| `BAAI/bge-reranker-base` | XLM-RoBERTa, sequence classification | rerank | bfloat16 | raw score max abs 0.064 (scores ~ -10..10), top-10 order identical, Spearman 0.9994 |
+| `sentence-transformers/msmarco-distilbert-base-v4` | DistilBERT, mean pooling | embed | bfloat16 | cosine >= 0.99989 |
+| `sentence-transformers/all-distilroberta-v1` | RoBERTa, mean pooling | embed | bfloat16 | cosine >= 0.99992 |
+| `Alibaba-NLP/gte-modernbert-base` | ModernBERT, CLS pooling (compiled at `-O1`, the default for ModernBERT) | embed | bfloat16 | cosine >= 0.99977 |
+| `cross-encoder/ms-marco-electra-base` | ELECTRA, sequence classification | rerank | bfloat16 | top-10 order identical, Spearman 0.9998 |
+| `cross-encoder/ms-marco-MiniLM-L6-v2` | BERT, sequence classification | rerank | bfloat16 | top-10 order identical, Spearman 0.9998 |
 
-Later starts load the compiled graphs from the cache (`TORCH_NEURONX_NEFF_CACHE_DIR`): 70-120 s for 8 replicas.
+Later starts load the compiled graphs from the cache (`TORCH_NEURONX_NEFF_CACHE_DIR`) instead of compiling.
 ModernBERT is compiled with `-O1` by default: at the compiler's default `-O2` some batch x sequence shapes returned
 wrong values (CLS cosine 0.996-0.998 vs CPU fp32 at e.g. [16, 128], also in fp32); `-O1` is exact on the same shapes
-and costs 1-6 % throughput. Override with `"cc_flags"`. Checkpoints without a `tokenizer.json` (e.g. the original
+with a small throughput cost. Override with `"cc_flags"`. Checkpoints without a `tokenizer.json` (e.g. the original
 `distilbert-base-uncased-finetuned-sst-2-english`) are rejected by the router itself, on any backend.
 
 ## Adding a model executor

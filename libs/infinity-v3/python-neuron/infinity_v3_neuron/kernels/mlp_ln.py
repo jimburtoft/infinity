@@ -1,4 +1,4 @@
-# source: gte_encoder_neuron_kernels/build/torch-neuron/gated_mlp_kernel.py (jburtoft/gte-encoder-neuron-kernels,
+# source: build/torch-neuron/gated_mlp_kernel.py (https://huggingface.co/kernels/jburtoft/gte-encoder-neuron-kernels,
 #   Apache-2.0, same author); modified: non-gated (BERT) MLP with up-projection bias, exact-erf GELU (or tanh GELU),
 #   fp32 LayerNorm affine intermediate (as res_ln), launch grid optional, explicit PSUM accumulate flags.
 """Fused BERT MLP + residual + post-LayerNorm (BertIntermediate + BertOutput, also RoBERTa / XLM-RoBERTa):

@@ -1,4 +1,4 @@
-# source: gte_encoder_neuron_kernels/build/torch-neuron/attn_block_pack.py (jburtoft/gte-encoder-neuron-kernels,
+# source: build/torch-neuron/attn_block_pack.py (https://huggingface.co/kernels/jburtoft/gte-encoder-neuron-kernels,
 #   Apache-2.0, same author); modified: separate q / k / v weights (BERT layout), RoPE optional (natural feature order
 #   without it).
 """Host-side weight packing for attn_block (pure NumPy; no torch or NKI import).

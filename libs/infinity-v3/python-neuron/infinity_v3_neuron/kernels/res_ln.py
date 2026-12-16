@@ -1,4 +1,5 @@
-# Fused residual add + LayerNorm, from jburtoft/gte-encoder-neuron-kernels (Apache-2.0, same author).
+# Fused residual add + LayerNorm, from https://huggingface.co/kernels/jburtoft/gte-encoder-neuron-kernels (Apache-2.0,
+# same author).
 """Fused residual add + LayerNorm (post-LN, with affine) for BERT-family encoders on Neuron.
 
     y = LayerNorm(x + r) * gamma + beta        x, r, y: [R, H] bf16, gamma/beta [128, H]; x + r and the

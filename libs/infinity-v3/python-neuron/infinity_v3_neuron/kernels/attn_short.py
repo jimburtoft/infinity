@@ -741,7 +741,7 @@ _OPS = {}
 
 def mask_mode():
     """The masking variant selected by INFINITY_NEURON_ATTN_MASK: "kb_accum" (default), "bounds" or "kb_pertile".
-    On trn2, kb_accum was never slower than bounds (1.08-1.10x at 128-token rows, 1.00-1.03x at 512)."""
+    kb_accum (the default) was never slower than bounds on Trainium2 in our measurements."""
     mode = os.environ.get("INFINITY_NEURON_ATTN_MASK", "kb_accum").strip() or "kb_accum"
     if mode not in MASK_MODES:
         raise ValueError("INFINITY_NEURON_ATTN_MASK must be one of %s, got %r" % (MASK_MODES, mode))
